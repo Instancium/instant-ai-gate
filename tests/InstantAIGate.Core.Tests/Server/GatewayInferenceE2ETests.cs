@@ -11,7 +11,8 @@ using System.Text;
 using System.Threading.Tasks;
 using Xunit;
 
-public class GatewayInferenceE2ETests : IClassFixture<GatewayTestFixture>
+[Collection(GatewayServerCollection.Name)]
+public class GatewayInferenceE2ETests 
 {
     private readonly GatewayTestFixture _fixture;
     private static readonly TestModelOptions ModelOptions = TestConfig.Model;

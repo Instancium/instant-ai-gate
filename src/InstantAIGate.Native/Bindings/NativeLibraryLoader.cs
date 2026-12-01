@@ -179,6 +179,7 @@ public static class NativeLibraryLoader
 
     private static void InitializeBackend()
     {
+        GgmlNative.ggml_backend_load_all();
         LlamaNative.llama_backend_init();
     }
 

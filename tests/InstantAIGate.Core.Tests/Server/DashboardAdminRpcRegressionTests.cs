@@ -25,12 +25,14 @@ using Xunit;
 /// in-memory TestServer transport, so a future switch back to an overload that ships the
 /// argument array as a single value fails here instead of in the browser.
 /// </summary>
-public sealed class DashboardAdminRpcRegressionTests : IClassFixture<DashboardAdminRpcRegressionTests.RegressionFixture>
+
+[Collection(GatewayServerCollection.Name)]
+public sealed class DashboardAdminRpcRegressionTests 
 {
-    private readonly RegressionFixture _fixture;
+    private readonly GatewayTestFixture _fixture;
     private readonly ITestOutputHelper _output;
 
-    public DashboardAdminRpcRegressionTests(RegressionFixture fixture, ITestOutputHelper output)
+    public DashboardAdminRpcRegressionTests(GatewayTestFixture fixture, ITestOutputHelper output)
     {
         _fixture = fixture;
         _output = output;

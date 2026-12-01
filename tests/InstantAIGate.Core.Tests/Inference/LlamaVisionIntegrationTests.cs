@@ -69,7 +69,6 @@ public class LlamaVisionIntegrationTests : IAsyncLifetime
     public ValueTask DisposeAsync()
     {
         _serviceProvider?.Dispose();
-        NativeLibraryLoader.Unload();
         return ValueTask.CompletedTask;
     }
 

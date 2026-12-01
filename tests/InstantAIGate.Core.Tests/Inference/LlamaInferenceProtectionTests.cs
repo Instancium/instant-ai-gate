@@ -12,7 +12,8 @@ using System;
 using System.Threading.Tasks;
 using Xunit;
 
-public class LlamaInferenceProtectionTests : IClassFixture<GatewayTestFixture>
+[Collection(GatewayServerCollection.Name)]
+public class LlamaInferenceProtectionTests 
 {
     private readonly GatewayTestFixture _fixture;
 
