@@ -1,19 +1,23 @@
 namespace InstantAIGate.Core.Tests.Server;
 
+using InstantAIGate.Core.Interfaces.Inference;
 using InstantAIGate.Core.Tests.TestConfiguration;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Threading.Tasks;
 using Xunit;
-
-public class GatewaySecurityAndHealthTests : IClassFixture<GatewayTestFixture>
+[Collection(GatewayServerCollection.Name)]
+public class GatewaySecurityAndHealthTests
 {
+    private readonly GatewayTestFixture _fixture;
     private readonly HttpClient _client;
     private readonly TestServerOptions _serverOptions;
 
     public GatewaySecurityAndHealthTests(GatewayTestFixture fixture)
     {
+        _fixture = fixture;
         _serverOptions = fixture.ServerOptions;
         _client = fixture.CreatePublicClient();
     }
@@ -28,8 +32,24 @@ public class GatewaySecurityAndHealthTests : IClassFixture<GatewayTestFixture>
     [Fact]
     public async Task HealthReady_ShouldReturn503_WhenNoModelLoaded()
     {
-        var response = await _client.GetAsync("/health/ready");
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        var modelManager = _fixture.Services.GetRequiredService<IModelManager>();
+        var stateManager = _fixture.Services.GetRequiredService<IGatewayStateManager>();
+
+        foreach (string repoId in modelManager.GetActiveModels().ToList())
+        {
+            await modelManager.UnloadModelAsync(repoId);
+        }
+
+        stateManager.Reset();
+        try
+        {
+            var response = await _client.GetAsync("/health/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        }
+        finally
+        {
+            await _fixture.EnsurePrimaryModelLoadedAsync();
+        }
     }
 
     [Fact]

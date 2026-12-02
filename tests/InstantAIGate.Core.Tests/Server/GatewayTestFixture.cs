@@ -1,11 +1,16 @@
 namespace InstantAIGate.Core.Tests.Server;
 
+using InstantAIGate.Core.Dtos.Config;
+using InstantAIGate.Core.Dtos.Status;
+using InstantAIGate.Core.Interfaces.Inference;
 using InstantAIGate.Core.Tests.TestConfiguration;
+using InstantAIGate.Native.Bindings;
 using InstantAIGate.Server;
 using InstantAIGate.SSR.Contracts;
 using InstantAIGate.SSR.Dtos;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using System;
@@ -13,11 +18,15 @@ using System.Collections.Generic;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
+using Xunit;
 
-public class GatewayTestFixture : WebApplicationFactory<Program>
+public class GatewayTestFixture : WebApplicationFactory<Program>, IAsyncLifetime
 {
     public TestServerOptions ServerOptions { get; } = TestConfig.Server;
     public TestModelOptions ModelOptions { get; } = TestConfig.Model;
+
+    public bool StartupModelLoadedOnBoot { get; private set; }
+    public string? StartupLoadedRepoId { get; private set; }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -27,14 +36,77 @@ public class GatewayTestFixture : WebApplicationFactory<Program>
             {
                 { "InstantAIGate:AdminApiKey", ServerOptions.AdminApiKey },
                 { "InstantAIGate:TenantApiKey", ServerOptions.TenantApiKey },
-                { "InstantAIGate:StartupModel:Enabled", "false" }
+                { "InstantAIGate:StartupModel:Enabled", "true" },
+                { "InstantAIGate:StartupModel:RepoId", ModelOptions.RepoId },
+                { "InstantAIGate:StartupModel:RepoId:0", ModelOptions.RepoId },
+                { "InstantAIGate:StartupModel:Profile", "Default" }
             });
         });
 
         builder.ConfigureServices(services =>
         {
             services.AddSingleton<IModelDownloader, TestModelDownloaderStub>();
+            services.Configure<HubOptions>(options => options.EnableDetailedErrors = true);
         });
+    }
+
+    public async ValueTask InitializeAsync()
+    {
+        NativeLibraryLoader.Load();
+
+        // Trigger host boot so ModelStartupWorker loads the primary test model once.
+        _ = Server;
+
+        var stateManager = Services.GetRequiredService<IGatewayStateManager>();
+        var modelManager = Services.GetRequiredService<IModelManager>();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        while (!cts.Token.IsCancellationRequested)
+        {
+            var snapshot = stateManager.GetSnapshot();
+            if (snapshot.Status == GatewayOperationalStatus.Ready)
+            {
+                StartupModelLoadedOnBoot = true;
+                StartupLoadedRepoId = modelManager.GetActiveSettings()?.RepoId;
+                return;
+            }
+
+            if (snapshot.Status == GatewayOperationalStatus.Faulted)
+            {
+                throw new InvalidOperationException(
+                    $"GatewayTestFixture startup worker entered Faulted state: {snapshot.ErrorMessage}");
+            }
+
+            await Task.Delay(50, cts.Token);
+        }
+
+        throw new TimeoutException(
+            "GatewayTestFixture: ModelStartupWorker did not reach 'Ready' state within 60 seconds.");
+    }
+
+    public async Task EnsurePrimaryModelLoadedAsync(CancellationToken ct = default)
+    {
+        var modelManager = Services.GetRequiredService<IModelManager>();
+        var stateManager = Services.GetRequiredService<IGatewayStateManager>();
+
+        if (modelManager.GetModelSettings(ModelOptions.RepoId) is null)
+        {
+            var loadOptions = ModelOptions.ModelLoad;
+            var config = new ModelSettings
+            {
+                RepoId = ModelOptions.RepoId,
+                ContextSize = loadOptions.ContextSize,
+                GpuLayerCount = loadOptions.GpuLayerCount,
+                BatchSize = loadOptions.BatchSize,
+                Threads = loadOptions.Threads,
+                VisionSupport = loadOptions.VisionSupport,
+                Type = loadOptions.VisionSupport ? ModelType.Vlm : ModelType.Llm
+            };
+
+            await modelManager.LoadModelAsync(config, ct);
+        }
+
+        stateManager.SetReady(ModelOptions.RepoId);
     }
 
     public HttpClient CreatePublicClient() => CreateClient(new WebApplicationFactoryClientOptions

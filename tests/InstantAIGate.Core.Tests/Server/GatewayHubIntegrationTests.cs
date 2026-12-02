@@ -16,7 +16,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 
-public class GatewayHubIntegrationTests : IClassFixture<GatewayTestFixture>
+[Collection(GatewayServerCollection.Name)]
+public class GatewayHubIntegrationTests 
 {
     private readonly GatewayTestFixture _fixture;
     private readonly TestServerOptions _serverOptions;

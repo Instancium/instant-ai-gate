@@ -1,0 +1,24 @@
+{
+  "product": "InstantAIGate",
+  "targets": [
+    {
+      "name": "net10.0",
+      "command": "dotnet",
+      "arguments": [
+        "publish",
+        "src/InstantAIGate.Server/InstantAIGate.Server.csproj",
+        "-c",
+        "Release",
+        "-r",
+        "win-x64",
+        "--self-contained",
+        "true",
+        "-p:Version={version}",
+        "-o",
+        "{stageDir}"
+      ],
+      "workingDirectory": ".",
+      "archiveName": "instant-ai-gate-{version}-win-x64.zip"
+    }
+  ]
+}
