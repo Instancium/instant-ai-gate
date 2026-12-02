@@ -3,8 +3,6 @@ namespace InstantAIGate.Client.Context;
 using System;
 using System.Threading;
 using System.Threading.Tasks;
-using InstantAIGate.Client.Transport;
-using Microsoft.AspNetCore.SignalR.Client;
 
 /// <summary>
 /// Prefix-preserving KV-cache strategy for checkpointed fan-out workloads (Map-Reduce and similar).
@@ -16,21 +14,47 @@ using Microsoft.AspNetCore.SignalR.Client;
 /// ReceiveError client callback instead of faulting the hub invocation, so a successful InvokeAsync
 /// is NOT proof of success. This strategy therefore verifies every lifecycle mutation by reading
 /// GetSessionTokenCount afterwards: the warm-up must have cached a positive token count, and a
-/// rollback must leave exactly the pinned count. Any mismatch marks the strategy as faulted,
-/// forcing callers to recreate the client and re-warm the prefix rather than silently continuing
-/// on a polluted KV-cache.
+/// rollback must leave exactly the pinned count. Any mismatch latches the shared
+/// <see cref="SessionReconnectGuard"/> as faulted, forcing callers to recreate the client and
+/// re-warm the prefix rather than silently continuing on a polluted KV-cache.
 /// </para>
 /// <para>
-/// Reconnect-aware: re-joins when the hub ConnectionId changes (server-side sessions survive
-/// reconnects within the disconnect grace period) and verifies the pinned prefix still exists.
-/// Not thread-safe: owned by a single chat client that serializes turns.
+/// Reconnect-aware: join tracking and post-reconnect token verification are delegated to
+/// <see cref="SessionReconnectGuard"/> (server-side sessions survive reconnects within the
+/// disconnect grace period). Not thread-safe: owned by a single chat client that serializes turns.
+/// </para>
+/// <para>
+/// TESTABILITY: session lifecycle RPCs flow through the internal <see cref="IGatewaySessionCommands"/>
+/// seam; the internal constructor accepts a factory so unit tests can substitute a deterministic
+/// fake without a live hub. The public parameterless constructor preserves production behavior.
 /// </para>
 /// </summary>
 public sealed class CheckpointedChatContextStrategy : IChatContextStrategy
 {
-    private string? _joinedConnectionId;
+    private readonly SessionReconnectGuard _guard = new();
+    private readonly Func<IChatSessionScope, IGatewaySessionCommands> _commandsFactory;
     private int? _checkpointPosition;
-    private bool _faulted;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="CheckpointedChatContextStrategy"/> class
+    /// bound to the live SignalR hub transport.
+    /// </summary>
+    public CheckpointedChatContextStrategy()
+        : this(null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance with an explicit session-commands factory (test seam).
+    /// WHY internal: the seam type is internal by design and must not leak into the public API surface.
+    /// </summary>
+    /// <param name="commandsFactory">
+    /// Factory resolving the commands adapter from the active scope, or <c>null</c> for the default hub adapter.
+    /// </param>
+    internal CheckpointedChatContextStrategy(Func<IChatSessionScope, IGatewaySessionCommands>? commandsFactory)
+    {
+        _commandsFactory = commandsFactory ?? HubGatewaySessionCommands.FromScope;
+    }
 
     /// <summary>
     /// Gets the currently pinned KV-cache token position, or <c>null</c> before the warm-up
@@ -49,10 +73,8 @@ public sealed class CheckpointedChatContextStrategy : IChatContextStrategy
     public async Task<int> CaptureCheckpointAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        int count = await scope.Hub.InvokeAsync<int>(
-            GatewayHubMethods.GetSessionTokenCount,
-            scope.SessionId,
-            cancellationToken).ConfigureAwait(false);
+        IGatewaySessionCommands commands = _commandsFactory(scope);
+        int count = await commands.GetTokenCountAsync(scope.SessionId, cancellationToken).ConfigureAwait(false);
         _checkpointPosition = count;
         return count;
     }
@@ -61,7 +83,7 @@ public sealed class CheckpointedChatContextStrategy : IChatContextStrategy
     public async Task PrepareTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        if (_faulted)
+        if (_guard.IsFaulted)
         {
             throw new GatewaySessionLostException(
                 scope.SessionId,
@@ -69,99 +91,75 @@ public sealed class CheckpointedChatContextStrategy : IChatContextStrategy
                 "Recreate the chat client and warm up the shared prefix again.");
         }
 
-        string? connectionId = scope.Hub.ConnectionId;
-        bool connectionChanged = _joinedConnectionId is null
-            || !string.Equals(_joinedConnectionId, connectionId, StringComparison.Ordinal);
-
-        if (connectionChanged)
-        {
-            await scope.Hub.InvokeAsync(
-                GatewayHubMethods.JoinSession,
-                scope.SessionId,
-                scope.RepoId,
-                cancellationToken).ConfigureAwait(false);
-            _joinedConnectionId = connectionId;
-
-            if (_checkpointPosition is int expected)
-            {
-                int actual = await scope.Hub.InvokeAsync<int>(
-                    GatewayHubMethods.GetSessionTokenCount,
-                    scope.SessionId,
-                    cancellationToken).ConfigureAwait(false);
-                if (actual < expected)
-                {
-                    _faulted = true;
-                    throw new GatewaySessionLostException(
-                        scope.SessionId,
-                        $"the server retains {actual} tokens after reconnect, which is below the pinned checkpoint {expected}. " +
-                        "The session was likely evicted after the disconnect grace period expired.");
-                }
-            }
-        }
+        IGatewaySessionCommands commands = _commandsFactory(scope);
+        await _guard.EnsureJoinedAsync(
+            commands,
+            scope.SessionId,
+            scope.RepoId,
+            _checkpointPosition,
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task SealTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        if (_joinedConnectionId is null || _faulted)
+        if (!_guard.IsJoined || _guard.IsFaulted)
         {
             return;
         }
 
+        IGatewaySessionCommands commands = _commandsFactory(scope);
         if (_checkpointPosition is null)
         {
-            await SealWarmupTurnAsync(scope, cancellationToken).ConfigureAwait(false);
+            await SealWarmupTurnAsync(scope, commands, cancellationToken).ConfigureAwait(false);
             return;
         }
 
-        await SealCheckpointedTurnAsync(scope, cancellationToken).ConfigureAwait(false);
+        await SealCheckpointedTurnAsync(scope, commands, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task CloseAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(scope);
-        if (_joinedConnectionId is null)
+        if (!_guard.IsJoined)
         {
             return;
         }
 
         try
         {
-            await scope.Hub.InvokeAsync(
-                GatewayHubMethods.DestroySession,
-                scope.SessionId,
-                cancellationToken).ConfigureAwait(false);
+            IGatewaySessionCommands commands = _commandsFactory(scope);
+            await commands.DestroyAsync(scope.SessionId, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            _joinedConnectionId = null;
+            _guard.Reset();
             _checkpointPosition = null;
-            _faulted = false;
         }
     }
 
-    private async Task SealWarmupTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken)
+    private async Task SealWarmupTurnAsync(
+        IChatSessionScope scope,
+        IGatewaySessionCommands commands,
+        CancellationToken cancellationToken)
     {
         int warmupTokens;
         try
         {
-            warmupTokens = await scope.Hub.InvokeAsync<int>(
-                GatewayHubMethods.GetSessionTokenCount,
-                scope.SessionId,
-                cancellationToken).ConfigureAwait(false);
+            warmupTokens = await commands.GetTokenCountAsync(scope.SessionId, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            _faulted = true;
+            _guard.Fault();
             throw new GatewaySessionLostException(
                 scope.SessionId, "failed to read the warm-up token count.", ex);
         }
 
         if (warmupTokens <= 0)
         {
-            _faulted = true;
+            _guard.Fault();
             throw new GatewaySessionLostException(
                 scope.SessionId,
                 "the warm-up turn cached no tokens. The session join or prefix inference failed " +
@@ -171,24 +169,19 @@ public sealed class CheckpointedChatContextStrategy : IChatContextStrategy
         _checkpointPosition = warmupTokens;
     }
 
-    private async Task SealCheckpointedTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken)
+    private async Task SealCheckpointedTurnAsync(
+        IChatSessionScope scope,
+        IGatewaySessionCommands commands,
+        CancellationToken cancellationToken)
     {
         int target = _checkpointPosition!.Value;
         try
         {
-            await scope.Hub.InvokeAsync(
-                GatewayHubMethods.RollbackSession,
-                scope.SessionId,
-                target,
-                cancellationToken).ConfigureAwait(false);
-
-            int actual = await scope.Hub.InvokeAsync<int>(
-                GatewayHubMethods.GetSessionTokenCount,
-                scope.SessionId,
-                cancellationToken).ConfigureAwait(false);
+            await commands.RollbackAsync(scope.SessionId, target, cancellationToken).ConfigureAwait(false);
+            int actual = await commands.GetTokenCountAsync(scope.SessionId, cancellationToken).ConfigureAwait(false);
             if (actual != target)
             {
-                _faulted = true;
+                _guard.Fault();
                 throw new GatewaySessionLostException(
                     scope.SessionId,
                     $"rollback verification failed: expected {target} cached tokens, but the gateway reports {actual}. " +
@@ -201,7 +194,7 @@ public sealed class CheckpointedChatContextStrategy : IChatContextStrategy
         }
         catch (Exception ex)
         {
-            _faulted = true;
+            _guard.Fault();
             throw new GatewaySessionLostException(
                 scope.SessionId, $"rollback to token position {target} failed.", ex);
         }
