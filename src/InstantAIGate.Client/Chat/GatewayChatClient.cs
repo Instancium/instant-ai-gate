@@ -170,26 +170,33 @@ public sealed class GatewayChatClient : IChatClient
             hub.Closed += OnClosed;
             hub.Reconnected += OnReconnected;
 
+            await _strategy.PrepareTurnAsync(scope, cancellationToken).ConfigureAwait(false);
+
+            Task sendTask = InvokeSendPromptDeltaAsync(hub, SessionId, message, channel.Writer, cancellationToken);
             try
             {
-                await _strategy.PrepareTurnAsync(scope, cancellationToken).ConfigureAwait(false);
-
-                await hub.InvokeAsync(
-                    GatewayHubMethods.SendPromptDelta,
-                    SessionId,
-                    message,
-                    cancellationToken).ConfigureAwait(false);
-
                 await foreach (var token in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                 {
                     await onToken(token).ConfigureAwait(false);
                 }
+
+                await sendTask.ConfigureAwait(false);
             }
             finally
             {
                 hub.Closed -= OnClosed;
                 hub.Reconnected -= OnReconnected;
                 channel.Writer.TryComplete();
+
+                try
+                {
+                    // Await hub invocation completion before sealing/rolling back the KV-cache session.
+                    await sendTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Terminal failure has already been propagated via channel completion or the try block.
+                }
 
                 try
                 {
@@ -206,6 +213,37 @@ public sealed class GatewayChatClient : IChatClient
             _turnLock.Release();
         }
     }
+
+
+    /// <summary>
+    /// Runs <c>SendPromptDelta</c> concurrently with channel consumption so token deltas stream
+    /// in real time while the server hub awaits the inference loop. Completes the channel on
+    /// both faulted invocations (e.g. <see cref="Microsoft.AspNetCore.SignalR.HubException"/>)
+    /// and normal return so the reader never hangs.
+    /// </summary>
+    private static async Task InvokeSendPromptDeltaAsync(
+        HubConnection hub,
+        string sessionId,
+        ChatMessage message,
+        ChannelWriter<string> writer,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await hub.InvokeAsync(
+                GatewayHubMethods.SendPromptDelta,
+                sessionId,
+                message,
+                cancellationToken).ConfigureAwait(false);
+            writer.TryComplete();
+        }
+        catch (Exception ex)
+        {
+            writer.TryComplete(ex);
+            throw;
+        }
+    }
+
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
