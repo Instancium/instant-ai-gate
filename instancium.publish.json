@@ -2,7 +2,7 @@
   "product": "InstantAIGate",
   "targets": [
     {
-      "name": "win-x64",
+      "name": "net10.0",
       "command": "dotnet",
       "arguments": [
         "publish",
@@ -10,7 +10,7 @@
         "-c",
         "Release",
         "-r",
-        "net10.0",
+        "win-x64",
         "--self-contained",
         "true",
         "-p:Version={version}",
