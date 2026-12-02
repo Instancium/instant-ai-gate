@@ -17,6 +17,15 @@ using Microsoft.Extensions.Logging;
 /// SignalR-backed <see cref="IChatClient"/> implementation that delegates KV-cache session
 /// lifecycle management to an <see cref="IChatContextStrategy"/> while streaming token deltas
 /// through an unbounded <see cref="Channel{T}"/>.
+/// <para>
+/// STREAM TERMINATION (defect D5): the authoritative end-of-stream signal is a terminal push
+/// callback (ReceiveTokenDelta with IsDone, ReceiveError, ReceiveContextOverflow,
+/// ReceiveSessionClosed) or a connection lifecycle event — NOT the return of the SendPromptDelta
+/// RPC. RPC completion does not guarantee that callbacks emitted before the return were already
+/// processed by the client, so completing the channel on RPC return can silently drop in-flight
+/// tokens or swallow a terminal error. The transport therefore waits for the terminal marker
+/// after a normal RPC return, bounded by <see cref="Configuration.GatewayOptions.StreamCompletionGracePeriod"/>.
+/// </para>
 /// </summary>
 public sealed class GatewayChatClient : IChatClient
 {
@@ -41,11 +50,9 @@ public sealed class GatewayChatClient : IChatClient
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(strategy);
         ArgumentNullException.ThrowIfNull(logger);
-
         _connection = connection;
         _strategy = strategy;
         _logger = logger;
-
         var prefix = string.IsNullOrWhiteSpace(connection.Options.ClientId)
             ? "client"
             : connection.Options.ClientId.Trim();
@@ -59,7 +66,6 @@ public sealed class GatewayChatClient : IChatClient
     public async Task<string> CompleteAsync(ChatMessage message, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(message);
-
         var builder = new StringBuilder();
         await StreamAsync(
             message,
@@ -69,7 +75,6 @@ public sealed class GatewayChatClient : IChatClient
                 return Task.CompletedTask;
             },
             cancellationToken).ConfigureAwait(false);
-
         return builder.ToString();
     }
 
@@ -87,7 +92,6 @@ public sealed class GatewayChatClient : IChatClient
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-
             await _connection.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
             var hub = await _connection.GetConnectedHubAsync(cancellationToken).ConfigureAwait(false);
             _lastHub = hub;
@@ -99,6 +103,11 @@ public sealed class GatewayChatClient : IChatClient
                 SingleWriter = false
             });
 
+            // WHY: the terminal marker is the authoritative end-of-stream signal (D5). Every
+            // terminal push handler signals it so the prompt-invocation pump can distinguish
+            // "the stream truly ended" from "the RPC merely returned while callbacks are in flight".
+            var terminalMarker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
             using var tokenSubscription = hub.On<SessionTokenDelta>(
                 GatewayHubMethods.ReceiveTokenDelta,
                 delta =>
@@ -107,15 +116,14 @@ public sealed class GatewayChatClient : IChatClient
                     {
                         return;
                     }
-
                     if (!string.IsNullOrEmpty(delta.Content))
                     {
                         channel.Writer.TryWrite(delta.Content);
                     }
-
                     if (delta.IsDone)
                     {
                         channel.Writer.TryComplete();
+                        terminalMarker.TrySetResult();
                     }
                 });
 
@@ -125,6 +133,7 @@ public sealed class GatewayChatClient : IChatClient
                 {
                     channel.Writer.TryComplete(new InvalidOperationException(
                         string.IsNullOrWhiteSpace(error) ? "Gateway returned an unspecified inference error." : error));
+                    terminalMarker.TrySetResult();
                 });
 
             using var overflowSubscription = hub.On<ContextOverflowReport>(
@@ -135,8 +144,8 @@ public sealed class GatewayChatClient : IChatClient
                     {
                         return;
                     }
-
                     channel.Writer.TryComplete(report.ToException());
+                    terminalMarker.TrySetResult();
                 });
 
             using var sessionClosedSubscription = hub.On<string>(
@@ -147,16 +156,17 @@ public sealed class GatewayChatClient : IChatClient
                     {
                         return;
                     }
-
                     channel.Writer.TryComplete(new IOException(
                         $"Gateway closed session '{SessionId}' while inference was in flight. " +
                         "The response may be incomplete."));
+                    terminalMarker.TrySetResult();
                 });
 
             Task OnClosed(Exception? error)
             {
                 var ex = error ?? new IOException("SignalR connection closed while streaming inference tokens.");
                 channel.Writer.TryComplete(ex);
+                terminalMarker.TrySetResult();
                 return Task.CompletedTask;
             }
 
@@ -164,6 +174,7 @@ public sealed class GatewayChatClient : IChatClient
             {
                 channel.Writer.TryComplete(
                     new IOException("SignalR connection reconnected mid-stream; in-flight inference was interrupted."));
+                terminalMarker.TrySetResult();
                 return Task.CompletedTask;
             }
 
@@ -172,14 +183,20 @@ public sealed class GatewayChatClient : IChatClient
 
             await _strategy.PrepareTurnAsync(scope, cancellationToken).ConfigureAwait(false);
 
-            Task sendTask = InvokeSendPromptDeltaAsync(hub, SessionId, message, channel.Writer, cancellationToken);
+            Task sendTask = InvokeSendPromptDeltaAsync(
+                hub,
+                SessionId,
+                message,
+                channel.Writer,
+                terminalMarker.Task,
+                _connection.Options.StreamCompletionGracePeriod,
+                cancellationToken);
             try
             {
                 await foreach (var token in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                 {
                     await onToken(token).ConfigureAwait(false);
                 }
-
                 await sendTask.ConfigureAwait(false);
             }
             finally
@@ -187,17 +204,13 @@ public sealed class GatewayChatClient : IChatClient
                 hub.Closed -= OnClosed;
                 hub.Reconnected -= OnReconnected;
                 channel.Writer.TryComplete();
-
                 try
                 {
-                    // Await hub invocation completion before sealing/rolling back the KV-cache session.
                     await sendTask.ConfigureAwait(false);
                 }
                 catch
                 {
-                    // Terminal failure has already been propagated via channel completion or the try block.
                 }
-
                 try
                 {
                     await _strategy.SealTurnAsync(scope, CancellationToken.None).ConfigureAwait(false);
@@ -214,18 +227,27 @@ public sealed class GatewayChatClient : IChatClient
         }
     }
 
-
     /// <summary>
     /// Runs <c>SendPromptDelta</c> concurrently with channel consumption so token deltas stream
-    /// in real time while the server hub awaits the inference loop. Completes the channel on
-    /// both faulted invocations (e.g. <see cref="Microsoft.AspNetCore.SignalR.HubException"/>)
-    /// and normal return so the reader never hangs.
+    /// in real time while the server hub awaits the inference loop.
+    /// <para>
+    /// DEFECT D5 FIX: a normal RPC return is NOT proof that all pushed callbacks were processed.
+    /// Completing the channel immediately on return can silently drop in-flight tokens or swallow
+    /// a terminal error, because <see cref="ChannelWriter{T}.TryComplete"/> honors only the first
+    /// call. The terminal marker (set by the push handlers) is therefore the authoritative
+    /// end-of-stream signal: after a normal return the pump waits for it, and only the configured
+    /// grace period bounds a server that returns without ever emitting a marker — converting a
+    /// potential hang into a loud failure. A faulted invocation still completes the channel
+    /// immediately so the reader never hangs.
+    /// </para>
     /// </summary>
     private static async Task InvokeSendPromptDeltaAsync(
         HubConnection hub,
         string sessionId,
         ChatMessage message,
         ChannelWriter<string> writer,
+        Task terminalMarker,
+        TimeSpan completionGrace,
         CancellationToken cancellationToken)
     {
         try
@@ -235,6 +257,9 @@ public sealed class GatewayChatClient : IChatClient
                 sessionId,
                 message,
                 cancellationToken).ConfigureAwait(false);
+
+            await WaitForTerminalMarkerAsync(terminalMarker, completionGrace, sessionId, cancellationToken)
+                .ConfigureAwait(false);
             writer.TryComplete();
         }
         catch (Exception ex)
@@ -244,6 +269,30 @@ public sealed class GatewayChatClient : IChatClient
         }
     }
 
+    /// <summary>
+    /// Waits for the authoritative terminal marker after a normal RPC return. Returns immediately
+    /// when the marker is already set (the common path). Throws <see cref="IOException"/> only when
+    /// the grace period elapses with no terminal callback, indicating the server violated the
+    /// streaming contract; this prevents a silent hang without masking in-flight callbacks.
+    /// </summary>
+    private static async Task WaitForTerminalMarkerAsync(
+        Task terminalMarker,
+        TimeSpan completionGrace,
+        string sessionId,
+        CancellationToken cancellationToken)
+    {
+        Task delay = Task.Delay(completionGrace, cancellationToken);
+        Task completed = await Task.WhenAny(terminalMarker, delay).ConfigureAwait(false);
+        if (completed == terminalMarker)
+        {
+            return;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new IOException(
+            $"Gateway returned from SendPromptDelta for session '{sessionId}' without a terminal " +
+            $"stream marker within {completionGrace.TotalSeconds:F0}s. The response may be incomplete.");
+    }
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
@@ -252,7 +301,6 @@ public sealed class GatewayChatClient : IChatClient
         {
             return;
         }
-
         await _turnLock.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -260,7 +308,6 @@ public sealed class GatewayChatClient : IChatClient
             {
                 return;
             }
-
             _disposed = true;
             if (_lastHub is { State: HubConnectionState.Connected })
             {

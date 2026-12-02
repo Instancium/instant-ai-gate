@@ -2,13 +2,13 @@ namespace InstantAIGate.Client.Chat;
 
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using InstantAIGate.Client.Context;
+using InstantAIGate.Client.Transport;
 using InstantAIGate.Core.Dtos.Inference;
 using Microsoft.Extensions.Logging;
 
@@ -17,6 +17,12 @@ using Microsoft.Extensions.Logging;
 /// session through warm-up, map, tree-reduce, and final phases. Buffered turns are retried with
 /// session recreation and prefix re-warm-up on recoverable session loss; the streaming final turn
 /// is retried only while no token has been delivered to the caller, preventing duplicate output.
+/// <para>
+/// RECOVERY CLASSIFICATION (D4): the decision whether a failure justifies a buffered retry is
+/// delegated to <see cref="GatewayErrorClassifier"/>, the single source of truth shared by all
+/// SDK clients, so retry policy cannot drift between capabilities and the substring stopgap
+/// has exactly one replacement point when the structured error envelope (G2) lands.
+/// </para>
 /// </summary>
 public sealed class ChatMapReduceClient : IChatMapReduceClient
 {
@@ -56,7 +62,6 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
         Validate(request);
         request.Progress?.Report(new MapReduceProgress(
             MapReducePhase.Warmup, 0, 1, "Warming up shared KV-cache prefix..."));
-
         PipelineSession session = await CreateWarmedSessionAsync(request, cancellationToken).ConfigureAwait(false);
         try
         {
@@ -64,7 +69,6 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
             ChatMessage finalPrompt = request.FinalPromptFactory(aggregated);
             request.Progress?.Report(new MapReduceProgress(
                 MapReducePhase.Final, 0, 1, "Streaming final response..."));
-
             var channel = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
             {
                 SingleReader = true,
@@ -123,7 +127,6 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
         {
             return joined;
         }
-
         int groupCount = (summaries.Count + request.ReduceGroupSize - 1) / request.ReduceGroupSize;
         var reduced = new List<string>(groupCount);
         for (int i = 0; i < summaries.Count; i += request.ReduceGroupSize)
@@ -133,7 +136,6 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
             request.Progress?.Report(new MapReduceProgress(
                 MapReducePhase.Reduce, groupIndex, groupCount,
                 $"Compressing summary group {groupIndex}/{groupCount}..."));
-
             int take = Math.Min(request.ReduceGroupSize, summaries.Count - i);
             string groupText = string.Join("\n- ", summaries.GetRange(i, take));
             ChatMessage prompt = request.ReducePromptFactory is { } factory
@@ -158,7 +160,7 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
             {
                 return await session.Client.CompleteAsync(message, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (attempt < request.MaxTurnAttempts && IsRecoverableSessionError(ex))
+            catch (Exception ex) when (attempt < request.MaxTurnAttempts && GatewayErrorClassifier.IsRecoverableSessionError(ex))
             {
                 _logger.LogWarning(
                     ex,
@@ -194,7 +196,7 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
                         cancellationToken).ConfigureAwait(false);
                     return;
                 }
-                catch (Exception ex) when (!yieldedAny && attempt < request.MaxTurnAttempts && IsRecoverableSessionError(ex))
+                catch (Exception ex) when (!yieldedAny && attempt < request.MaxTurnAttempts && GatewayErrorClassifier.IsRecoverableSessionError(ex))
                 {
                     _logger.LogWarning(
                         ex,
@@ -246,14 +248,6 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
     {
         IChatClient replacement = await CreateWarmedClientAsync(request, cancellationToken).ConfigureAwait(false);
         await session.ReplaceAsync(replacement).ConfigureAwait(false);
-    }
-
-    private static bool IsRecoverableSessionError(Exception exception)
-    {
-        return exception is GatewaySessionLostException or IOException
-            || (exception is InvalidOperationException
-                && (exception.Message.Contains("not active", StringComparison.OrdinalIgnoreCase)
-                    || exception.Message.Contains("was not found", StringComparison.OrdinalIgnoreCase)));
     }
 
     private static string BuildDefaultReducePrompt(string groupText)

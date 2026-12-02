@@ -68,12 +68,28 @@ public sealed class GatewayOptions
     ];
 
     /// <summary>
+    /// Gets or sets the grace period the chat transport waits for a terminal stream marker
+    /// (ReceiveTokenDelta with IsDone, ReceiveError, ReceiveContextOverflow, ReceiveSessionClosed)
+    /// after the SendPromptDelta RPC returns normally, before failing the turn.
+    /// WHY: RPC completion is not proof that all pushed callbacks were processed by the client.
+    /// Completing the token channel on RPC return can silently drop in-flight tokens or swallow a
+    /// terminal error (defect D5). The transport therefore treats the terminal marker as the
+    /// authoritative end-of-stream signal and uses this grace only as a safety net against a server
+    /// that returns without ever emitting a marker, converting a potential hang into a loud failure.
+    /// In the normal path the marker arrives within milliseconds, so the grace is never exhausted.
+    /// Defaults to 10 seconds.
+    /// </summary>
+    public TimeSpan StreamCompletionGracePeriod { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
     /// Validates the required configuration values and throws an <see cref="InvalidOperationException"/>
     /// if the options cannot produce a valid authenticated gateway connection.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// Thrown when <see cref="BaseUrl"/> is invalid, <see cref="HubPath"/> is empty,
-    /// <see cref="ApiKey"/> is missing, or <see cref="ClientId"/> is empty.
+    /// <see cref="ApiKey"/> is missing, <see cref="ClientId"/> is empty,
+    /// <see cref="ExpectedEmbeddingDimension"/> is non-positive, or
+    /// <see cref="StreamCompletionGracePeriod"/> is non-positive.
     /// </exception>
     public void Validate()
     {
@@ -100,6 +116,11 @@ public sealed class GatewayOptions
         if (ExpectedEmbeddingDimension is <= 0)
         {
             throw new InvalidOperationException("GatewayOptions.ExpectedEmbeddingDimension must be positive when specified.");
+        }
+
+        if (StreamCompletionGracePeriod <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException("GatewayOptions.StreamCompletionGracePeriod must be positive.");
         }
     }
 
