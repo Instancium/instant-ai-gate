@@ -2,9 +2,12 @@
 # Instancium / InstantAIGate — MSVC CRT Delivery & Verification Script
 #==============================================================================
 # Expected folder layout (same convention as start.ps1):
-#   runtimes/
-#   ├── build/deploy-msvc-crt.ps1  <-- THIS script lives here ($PSScriptRoot)
-#   └── win-x64/                   <-- 4 app-local CRT DLLs go here (..\win-x64)
+#   <repo-root>/
+#   ├── .git/
+#   ├── docs/msvc-crt-manifest.md      <-- Generated verification manifest
+#   └── .../runtimes/
+#       ├── build/deploy-msvc-crt.ps1  <-- THIS script lives here ($PSScriptRoot)
+#       └── win-x64/                   <-- 4 app-local CRT DLLs go here (..\win-x64)
 #
 # ELI5 (What this script does):
 #   llama.dll & friends are compiled with Microsoft's C++ compiler, so at load
@@ -22,7 +25,7 @@
 #      Windows catalog store by the VS/redist installer), older ones are
 #      embedded Authenticode-signed — BOTH are accepted, anything else aborts.
 #   4. Prints and saves a File / Version / Signature / SHA-256 markdown table
-#      ready to paste into THIRD-PARTY-NOTICES.md.
+#      into <repo-root>\docs\msvc-crt-manifest.md (or custom -ManifestPath).
 #==============================================================================
 param(
     # OPTIONAL explicit path to the CRT folder (...\x64\Microsoft.VC14x.CRT).
@@ -33,8 +36,9 @@ param(
     [string]$RedistRoot = "",
     # Destination folder for the 4 DLLs, relative to THIS script (runtimes\build).
     [string]$OutputDir = "..\win-x64",
-    # Where to save the markdown manifest, relative to THIS script.
-    [string]$ManifestPath = "msvc-crt-manifest.md"
+    # OPTIONAL explicit path for the markdown manifest.
+    # When empty, auto-resolves to <git-repo-root>\docs\msvc-crt-manifest.md.
+    [string]$ManifestPath = ""
 )
 
 # Stop immediately if any PowerShell command throws an error.
@@ -51,6 +55,24 @@ function Resolve-ScriptPath {
         return [System.IO.Path]::GetFullPath($Path)
     }
     return [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot $Path))
+}
+
+# Helper: Walk upward from StartDir until a '.git' entry (dir or worktree file)
+# is found so the manifest always lands in the repository's top-level /docs.
+function Find-GitRepoRoot {
+    param([Parameter(Mandatory = $true)][string]$StartDir)
+    $current = [System.IO.Path]::GetFullPath($StartDir)
+    while ($current) {
+        if (Test-Path (Join-Path $current ".git")) {
+            return $current
+        }
+        $parent = Split-Path $current -Parent
+        if (-not $parent -or $parent -eq $current) {
+            break
+        }
+        $current = $parent
+    }
+    throw "Could not locate repository root ('.git') above '$StartDir'. Pass -ManifestPath explicitly."
 }
 
 # Helper: Locate vswhere.exe (ships with the Visual Studio Installer).
@@ -194,7 +216,7 @@ function Assert-MicrosoftSignature {
 }
 
 # Helper: Print a human table + a markdown block for THIRD-PARTY-NOTICES.md,
-# and save the markdown manifest next to this script.
+# and save the markdown manifest to the resolved target path.
 function Write-CrtManifest {
     param(
         [Parameter(Mandatory = $true)][object[]]$Rows,
@@ -218,7 +240,13 @@ function Write-CrtManifest {
     foreach ($r in $Rows) {
         $md += "| $($r.File) | $($r.Version) | $($r.Signature) | $($r.Sha256) |"
     }
+
+    $manifestDir = Split-Path $ManifestFile -Parent
+    if ($manifestDir) {
+        New-Item -ItemType Directory -Force -Path $manifestDir | Out-Null
+    }
     Set-Content -Path $ManifestFile -Value $md -Encoding UTF8
+
     Write-Host ($Rows | Format-Table -AutoSize | Out-String)
     Write-Host "Markdown block for THIRD-PARTY-NOTICES.md:" -ForegroundColor Cyan
     Write-Host ($md -join [Environment]::NewLine)
@@ -226,8 +254,13 @@ function Write-CrtManifest {
 }
 
 # Resolve all paths BEFORE doing any work so we never get lost.
-$ResolvedOutputDir    = Resolve-ScriptPath $OutputDir
-$ResolvedManifestPath = Resolve-ScriptPath $ManifestPath
+$ResolvedOutputDir = Resolve-ScriptPath $OutputDir
+if ($ManifestPath) {
+    $ResolvedManifestPath = Resolve-ScriptPath $ManifestPath
+} else {
+    $RepoRoot = Find-GitRepoRoot -StartDir $PSScriptRoot
+    $ResolvedManifestPath = Join-Path $RepoRoot "docs\msvc-crt-manifest.md"
+}
 
 Write-Host "Resolved paths:" -ForegroundColor DarkCyan
 Write-Host "  Script dir   : $PSScriptRoot"

@@ -122,7 +122,7 @@ public sealed class DashboardTelemetryClient : IAsyncDisposable
             var builder = new HubConnectionBuilder()
                 .WithUrl(_hubUrl, options =>
                 {
-                    options.AccessTokenProvider = () => Task.FromResult(apiKey);
+                    options.AccessTokenProvider = () => Task.FromResult<string?>(apiKey);
                     _configureConnection?.Invoke(options);
                 })
                 .WithAutomaticReconnect(RetryBackoff);

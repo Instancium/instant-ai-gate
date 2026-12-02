@@ -14,182 +14,188 @@
 
 ## The Philosophy: Controlled AI Context & Specialized Stability
 
-Unlike conventional stateless proxies that attempt one-size-fits-all universality, InstantAIGate is purpose-built for deep, production-grade memory control and deterministic behavior. 
+Unlike conventional stateless proxies that attempt one-size-fits-all universality, InstantAIGate is purpose-built for deep, production-grade memory control and deterministic behavior.
 
-- **Architectural Specialization:** The Qwen family of models is our reference architecture and first-class citizen. While the underlying boundary (`llama.cpp` / `mtmd`) is model-agnostic, additional model families are integrated only after strict validation, determinism checks, and hardware-profile tuning via the `config/model_catalog.json` curation pipeline.
+- **Architectural Specialization:** The Qwen family of models (`Qwen3`, `Qwen3-VL`, `Qwen3-Embedding`) is our reference architecture and first-class citizen. While the underlying boundary (`llama.cpp` / `mtmd`) is model-agnostic, additional model families are integrated only after strict validation, determinism checks, and hardware-profile tuning via the `config/model_catalog.json` curation pipeline.
 - **True State Transparency:** We reject opaque server-side mitigations like hidden sliding windows, lossy token summarization, or unseen system prefixes. Clients gain direct visibility into exact token boundaries, physical cache reservations, and state shifts.
 
 > You cannot control an intelligence if you do not control its memory. InstantAIGate provides the raw primitives to manage conversational state explicitly, reliably, and deterministically.
 
-For a definitive list of officially supported and tested model configurations, refer to the [`config/model_catalog.json`](config/model_catalog.json) file.
-
+For a definitive list of officially supported and tested model configurations, refer to [`config/model_catalog.json`](config/model_catalog.json).
 
 ## Key Features
 
 ### 1. Multi-Model VRAM Pool & Orchestration
 - **Concurrent Residency:** Host generative chat/vision models (`LLM` / `VLM`) and dedicated `Embedding` models side-by-side in GPU VRAM without contention.
-- **Isolated Context Pools:** Each loaded model maintains its own independent context pool (`MaxContexts`), active lease counter, and concurrency semaphore. 
-- **Targeted Operations:** Execute type-scoped hot-swaps (`SwapModelAsync`) or targeted VRAM purges (`PurgeIdleContextsAsync`) on specific models without disrupting parallel workloads.
+- **Isolated Context Pools:** Each loaded model maintains its own independent context pool (`MaxContexts`), active lease counter, and concurrency semaphore.
+- **Targeted Operations:** Execute type-scoped hot-swaps (`SwapModelAsync`), bounded graceful unloads (15 s drain guard), or targeted VRAM purges (`PurgeIdleContextsAsync`) without disrupting parallel workloads.
 
 ### 2. Native Embeddings & Auto-Routing
-- **High-Throughput Vector Generation (`GenerateEmbeddingsAsync`):** Stateless batch token decoding with optional $L_2$ unit-vector normalization.
+- **High-Throughput Vector Generation (`GenerateEmbeddingsAsync`):** Stateless batch token decoding with optional L2 unit-vector normalization.
 - **Dimension Introspection (`GetEmbeddingDimensionAsync`):** Query native vector width (`n_embd`) directly to provision vector indices prior to ingestion.
-- **Intelligent Auto-Routing:** Embedding requests missing a specific repository ID (or targeting a chat model) are automatically routed to the active dedicated embedding model via the `EmbeddingModelResolver`.
+- **Intelligent Auto-Routing:** Embedding requests missing a repository ID (or targeting a non-embedding chat model) are automatically routed to the active dedicated embedding model via `EmbeddingModelResolver`. `HardwareProfilePolicy` also ensures embedding models are never booted under chat profiles when an `Embedding` profile is defined.
 
 ### 3. Direct KV-Cache Control
-- **Prefix Checkpointing (`RollbackSession`):** Instantly roll back to fixed token boundaries without re-evaluating preceding prefixes (backed by `llama_memory_seq_rm`).
-- **Selective Sequence Shifting (`ShiftSessionCache`):** Perform native sliding window operations, excising intermediate turns while preserving system prompts and visual projection tokens (backed by `llama_memory_seq_add`).
-- **Context Recycling:** Pre-allocated native `llama_context` slots are pooled and reused across sessions to maximize throughput.
+- **Prefix Checkpointing (`RollbackSession`):** Deterministically truncate the KV-cache suffix to a fixed token boundary without re-evaluating preceding prefixes (backed by `llama_memory_seq_rm`). Fully supported across both CPU and GPU/FlashAttention execution modes.
+- **Selective Sequence Shifting (`ShiftSessionCache`):** Native sliding-window eviction (backed by `llama_memory_seq_rm` + `llama_memory_seq_add`) for plain CPU KV-cache configurations. Enforces a pre-flight `llama_memory_can_shift` guard and rejects unsupported FlashAttention/GPU-offload profiles with `NotSupportedException` rather than corrupting memory.
+- **Context Recycling:** Pre-allocated native `llama_context` slots are pooled and reused across sessions to minimize allocation latency.
 
-### 4. Zero-Mutation Policy & Fail-Safe Guard
-- The gateway enforces a strict zero-mutation policy: what you send is exactly what resides in memory. No silent pruning or surprise drops.
-- **Fail-Safe Guard:** Token capacity is strictly validated *before* dispatching to native decoding routines. Capacity breaches trigger a `ContextOverflowException` to prevent engine crashes.
+### 4. Zero-Mutation Policy, Streaming Integrity & Fail-Safe Guards
+- **Zero-Mutation Policy:** What you send is exactly what resides in memory — no silent pruning or hidden prompt rewrites.
+- **Pre-Flight Context Guard:** Token capacity is validated *before* dispatching to native decoding; breaches emit a wire-safe `ContextOverflowReport` (mapped to `ContextOverflowException` in .NET clients).
+- **UTF-8 BPE Stream Safety & Loop Guard:** `BpeStreamDecoder` preserves split multibyte UTF-8 sequences across BPE token boundaries, while `RepetitionGuard` detects and aborts degenerate n-gram repetition loops.
 
-### 5. Native State Protocol (SignalR)
-- **High-Performance Transport:** Full-duplex interaction over a single `/hub/gateway` endpoint with incremental delta transmission (`SendPromptDelta`).
-- **Single-Pass Media Tokenization:** Image embeddings are computed once and pinned in the KV-cache, eliminating repetitive binary transfers in multi-turn VLM chats.
-- **Role-Based Access Control (RBAC):** API Keys enforce `GatewayUser` policies for data operations and `GatewayAdmin` policies for control-plane and memory management.
+### 5. Native State Protocol (SignalR) & Configurable Payload Guard
+- **Full-Duplex Transport:** Single `/hub/gateway` endpoint supporting incremental delta transmission (`SendPromptDelta`) and real-time token streaming (`ReceiveTokenDelta`).
+- **Configurable Inbound Message Size (`InstantAIGate:Gateway:MaximumReceiveMessageBytes`):** Defaults to 32 KB (matching SignalR) and can be raised up to a hard memory-guard ceiling of 16 MiB (`16777216` bytes) to support inline `image_base64` multimodal payloads without disabling DoS protection.
+- **Single-Pass Media Tokenization:** Image embeddings are computed once and pinned in the KV-cache; `ImageFileContent` is rejected on the remote plane for defense-in-depth.
+- **Constant-Time RBAC:** `ApiKeyAuthMiddleware` validates Bearer tokens (`Authorization: Bearer` or `?access_token=`) in constant time against `InstantAIGate:AdminApiKey` (`GatewayAdmin`) and `InstantAIGate:TenantApiKey` (`GatewayUser`).
 
 ### 6. Real-Time Observability
-- **Event-Driven Telemetry:** Admin metrics (VRAM leases, request backpressure), native model details, and gateway operational state transitions are streamed reactively without polling.
-- **Native Log Interception:** C++ `stderr` from `llama.cpp` and `mtmd` is captured natively and piped to admin clients via `SignalRLoggerProvider`.
+- **Event-Driven Telemetry:** Admin metrics (VRAM leases, queue backpressure), native model details, and gateway operational state transitions are streamed reactively via `MetricsBroadcasterWorker`.
+- **Vendor-Agnostic Hardware Telemetry:** `SystemHardwareTelemetryProvider` aggregates process/host RAM, CPU load, and GPU VRAM via `CompositeVramProbe` (Windows DXGI + PDH, Linux DRM sysfs, and Vulkan `DEVICE_LOCAL` heap introspection).
+- **Native Log Interception:** OS-level C++ `stderr` from `llama.cpp` and `mtmd` is captured by `NativeStreamRedirector` and piped to admin clients via `SignalRLoggerProvider`.
 
-### 7. Autonomous Startup Pipeline
-- **Auto-Provisioning:** Configure startup arrays (`InstantAIGate:StartupModel`) with distinct hardware profiles (e.g., `Default` vs. `Embedding`). The gateway automatically downloads missing GGUF files, validates headers, and loads them sequentially into VRAM.
-- Ready for orchestrator integration via `/health/live` and `/health/ready` probes.
+### 7. Autonomous Startup Pipeline (SSR)
+- **Self-Service Provisioning (`InstantAIGate.SSR`):** Configure startup model lists (`InstantAIGate:StartupModel:Models`) with distinct hardware profiles. `ModelStartupWorker` resolves catalog entries, downloads missing GGUF and `mmproj` assets in parallel, validates GGUF headers natively (`VocabOnly`), and loads models sequentially.
+- Orchestrator-ready HTTP probes: `/health/live` and `/health/ready`.
 
 ### 8. VRAM Leak Protection & Resilience
-- **Disconnect Grace Period:** Network interruptions preserve session context in VRAM for a configurable window (default: 30s), enabling seamless client reconnections.
-- **Safe Eviction:** Abandoned sessions exceeding the idle timeout are safely synchronized with internal `ExecutionGate` semaphores before being returned to the VRAM pool.
+- **Disconnect Grace Period:** Network drops preserve session KV-cache in VRAM for `InstantAIGate:Sessions:DisconnectGracePeriodSeconds` (default: 30 s), allowing seamless session resumption via `JoinSession`.
+- **Safe Eviction:** Idle sessions exceeding `IdleTimeoutMinutes` (default: 3 min) synchronize with per-session `ExecutionGate` semaphores before releasing native contexts, preventing `llama_decode` use-after-free crashes.
 
 ### 9. Diagnostic Web Dashboard *(Experimental)*
 > **Experimental Feature:** `InstantAIGate.Dashboard` is currently in an experimental stage. UI workflows, metrics heuristics, and control-plane endpoints may change in minor releases.
 
-A Blazor WebAssembly diagnostic console (`src/InstantAIGate.Dashboard`) connected to the gateway Control Plane (`/hub/gateway`, requires an Admin API key):
+A Blazor WebAssembly diagnostic console (`src/InstantAIGate.Dashboard`) served directly by `InstantAIGate.Server` and connected to the Control Plane (`/hub/gateway`, requires Admin API key):
 - **1 Hz Hardware & Memory Retention Diagnostics:** Visualizes GPU VRAM (or Unified Memory on CPU-only hosts), compares loaded weights and estimated KV-cache against process memory, and flags suspected native memory retention or VRAM spillover risk.
 - **Model Pool & Session Control:** Inspects per-model context slots (active leases, idle pooled contexts, unallocated slots) and active sessions with context fill bars, with guarded two-step controls to purge idle contexts, unload models, force-kill sessions, trigger .NET GC, or adjust queue limits.
-- **Throughput & Native Log Terminal:** Tracks aggregate Prompt/Eval TPS and request queue utilization alongside a live, filterable native log stream and an in-memory admin operation audit journal.
-
+- **Throughput & Native Log Terminal:** Tracks aggregate Prompt/Eval TPS and queue utilization alongside a live filterable native log stream and an in-memory admin operation audit journal.
 
 ## Architecture
 
-InstantAIGate isolates client orchestration from the gateway server and underlying native execution backends.
+InstantAIGate enforces strict separation across client SDKs, the ASP.NET Core gateway host, self-service model provisioning, and the native P/Invoke boundary.
 
 <p align="center">
   <img src="media/architecture.svg" alt="InstantAIGate Architecture Diagram" width="800"/>
 </p>
 
-### A. Client Layer
-- **Language Agnostic:** Integrates smoothly via official SignalR client libraries (JS/TS, Python, Go, Rust, C#).
-- **Official .NET SDK (`InstantAIGate.Client`):** A ready-to-use, capability-segregated SignalR client library providing connection management, streaming chat, embeddings, Data Plane telemetry, and pluggable KV-cache context strategies.
-- **Reference Client (`InstantAIGate.Cli`):** An open-source CLI demonstrating multi-model management, token budgeting, checkpointed ingestion, and multimodal streaming.
-- **Diagnostic Console (`InstantAIGate.Dashboard`, *Experimental*):** A Blazor WebAssembly web UI for real-time Control Plane telemetry and VRAM/session administration.
+| Module | Responsibility |
+| --- | --- |
+| `InstantAIGate.Core` | Domain DTOs, exceptions, `IGatewayHub` / `IGatewayHubAdmin` contracts, `ModelManager`, `ModelProvider`, `SessionInferenceManager`, `DynamicRequestQueue`, `EmbeddingModelResolver`, `GatewayStateManager`, `SystemHardwareTelemetryProvider`. |
+| `InstantAIGate.Native` | P/Invoke bindings (`LlamaNative`, `GgmlNative`, `MtmdNative`), `LlamaInference`, `BpeStreamDecoder`, `RepetitionGuard`, `NativeModelValidator`, Windows DXGI/PDH & Vulkan VRAM probes, and platform native runtimes. |
+| `InstantAIGate.SSR` | Self-Service Runtime (`ModelCatalogService`, `ParallelModelDownloader`) for catalog lookup and multi-stream GGUF asset downloads. |
+| `InstantAIGate.Server` | ASP.NET Core 10 SignalR host (`/hub/gateway`), RBAC middleware, configurable transport options (`GatewayTransportOptions`), startup/download/telemetry background workers, health probes, and Blazor WASM dashboard hosting. |
+| `InstantAIGate.Client` | Official .NET 10 SignalR client SDK: shared `IGatewayConnection`, `IChatClient` / `IChatClientFactory`, `IChatMapReduceClient`, `IGatewayEmbeddingClient`, `IGatewayTelemetryClient`, and pluggable `IChatContextStrategy` implementations. |
+| `InstantAIGate.Cli` | Reference interactive CLI (`Spectre.Console`) supporting both local in-process engine execution and remote gateway control. |
+| `InstantAIGate.Dashboard` | *(Experimental)* Blazor WebAssembly Control Plane UI for live hardware, VRAM pool, session, and native log inspection. |
 
-### B. Gateway Core (`InstantAIGate.Server`)
-- Acts as the central coordinator, mapping persistent `SessionId` tokens directly to leased native memory handles (`InferenceContext`).
-- Manages the thread-safe `GatewayStateManager`, handles zero-mutation delta ingestion, and routes requests to the appropriate model pools.
+## Prebuilt Releases & Cryptographic Verification
 
-### C. Native Engine Boundary
-- **Dynamic Request Queue:** Provides backpressure control, prioritizing and throttling requests to prevent hardware saturation.
-- **P/Invoke Bindings:** `LlamaNative` and `MtmdNative` execute hardware-accelerated tensor operations directly via compiled runtimes, avoiding runtime virtualization overhead.
+Self-contained server binaries (`instant-ai-gate-{version}-win-x64.zip`) are published directly in **GitHub Releases** with precompiled `llama.cpp` / `ggml` / `mtmd` native backends and the four required app-local Microsoft CRT DLLs bundled inside — ready to run on clean Windows x64 hosts without installing the .NET runtime, CUDA, or the VC++ Redistributable.
 
-## Native Runtimes & Binaries
+### Signed Release Artifacts
+Release packages are built declaratively from `instancium.publish.json` and cryptographically signed via the Instancium Trust release chain:
+- Every release includes a signed `manifest.json` and detached Ed25519 signature (`manifest.sig`) pinning SHA-256 digests and exact file sizes for all release archives.
+- Signatures establish end-to-end artifact authenticity for upcoming **Instancium Installer** automated verification and offline security audits.
 
-InstantAIGate interfaces directly with compiled `llama.cpp` inference binaries (`v0.4.0`) located in `src/InstantAIGate.Native/runtimes/`. 
+## Native Runtimes, Microsoft CRT & Independent Rebuild
 
-> **Roadmap Note:** Currently, native binaries can be built independently using the provided build scripts. In upcoming releases, this process will be simplified by bundling precompiled binary drivers directly with the repository code.
+InstantAIGate interfaces directly with compiled `llama.cpp` (`v0.4.0`), `ggml`, and `mtmd` libraries stored in `src/InstantAIGate.Native/runtimes/`.
 
-### Manual Build Instructions
+### Why App-Local Microsoft Visual C++ Runtime (CRT) DLLs Are Bundled (Windows x64)
+On Windows x64, `llama.dll`, `mtmd.dll`, and the dynamically loaded `ggml*.dll` plugins are compiled with MSVC and depend on the Microsoft C++ runtime at DLL load time. To guarantee out-of-the-box execution on **clean Windows x64 machines and CPU-only hosts** (without requiring operators or end users to pre-install a system-wide VC++ Redistributable), InstantAIGate ships **exactly four** unmodified Microsoft CRT libraries app-local alongside the native binaries:
 
-#### Windows (`win-x64`)
-1. Ensure CMake and Visual Studio Build Tools are installed.
-2. Run the build script:
-   ```powershell
-   .\src\InstantAIGate.Native/runtimes/build/start.ps1
-   ```
-   *Automatically clones `llama.cpp` (if missing), checks out `v0.4.0`, configures Vulkan support, and places artifacts in `win-x64/native`.*
+- `vcruntime140.dll`
+- `vcruntime140_1.dll`
+- `msvcp140.dll`
+- `concrt140.dll`
 
-#### Linux (`linux-x64`)
-1. Ensure Docker and Docker Compose are installed.
-2. Run the build script:
-   ```bash
-   chmod +x src/InstantAIGate.Native/runtimes/build/start.sh
-   ./src/InstantAIGate.Native/runtimes/build/start.sh
-   ```
-   *Compiles libraries inside a container and extracts them to `linux-x64/native` preserving symlinks via tarballs.*
+Additional portability guarantees:
+- **Dynamic Backends (`GGML_BACKEND_DL=ON` + `GGML_CPU_ALL_VARIANTS=ON`):** Vulkan (`ggml-vulkan.dll`) and CPU ISA variants (`ggml-cpu-*.dll`) load dynamically as plugins. `vulkan-1.dll` is **never** bundled — it always comes from the host GPU driver. On CPU-only hosts without Vulkan drivers, the engine seamlessly skips Vulkan and selects the fastest supported CPU backend without crashing.
+- **No OpenMP Redistributable (`GGML_OPENMP=OFF`):** `llama.cpp` uses its built-in thread pool, avoiding `vcomp140.dll`.
+
+### Why `docs/msvc-crt-manifest.md` Contains SHA-256 Hashes & Signature Metadata
+- **Verification Manifest:** [`docs/msvc-crt-manifest.md`](docs/msvc-crt-manifest.md)
+- **Why this manifest exists:** Modern Microsoft Visual Studio / MSVC redistributables (`14.4x+` / `14.5x+`) sign CRT DLLs via **Windows Catalog signatures (`.cat`)** registered in the build machine's OS catalog store rather than embedded Authenticode signatures. When those unmodified DLLs are deployed app-local onto a clean machine that does not have Visual Studio or the VC++ Redistributable installed, `Get-AuthenticodeSignature` may report `NotSigned` simply because the local machine lacks the `.cat` catalog (the Windows loader does not require signatures to load app-local DLLs).
+- **Auditability:** During packaging, `deploy-msvc-crt.ps1` enforces a fail-fast gate on the build machine — verifying source/destination SHA-256 equality and a `Valid` Microsoft signature (`Authenticode` or `Catalog`, `O=Microsoft Corporation`) — and records the exact MSVC redist version, file versions, signature types, and **SHA-256 hashes** in [`docs/msvc-crt-manifest.md`](docs/msvc-crt-manifest.md) so downstream teams can independently verify byte-for-byte integrity.
+
+### Independent Native Rebuild Notice
+> **Build From Source:** You do not have to trust prebuilt native drivers or bundled CRT binaries. You can independently compile `llama.cpp` / `ggml` / `mtmd` and re-deploy/verify the Microsoft CRT DLLs from your own Visual Studio installation using the scripts and step-by-step guide in [`src/InstantAIGate.Native/runtimes/README.md`](src/InstantAIGate.Native/runtimes/README.md).
+
+Quick summary:
+- **Windows (`win-x64`):** Run `.\build\deploy-msvc-crt.ps1` followed by `.\build\start.ps1` from `src/InstantAIGate.Native/runtimes/`. Artifacts are deployed directly to `runtimes/win-x64/` and the manifest is updated in `docs/msvc-crt-manifest.md`.
+- **Linux (`linux-x64`):** Run `./build/start.sh` from `src/InstantAIGate.Native/runtimes/` (requires Docker / Docker Compose).
 
 ## Client Integration & Protocol Contract
 
-The complete wire contract is documented in the [Client Integration Guide](docs/client-integration-guide.md).
+The complete SignalR wire contract, SDK usage guide, configuration reference, and recovery patterns are documented in the [**Client Integration Guide**](docs/client_integration_guide.md).
 
 ### .NET Integration Packages
 
-InstantAIGate provides two complementary NuGet packages with distinct responsibilities:
+InstantAIGate publishes two complementary NuGet packages with distinct responsibilities:
 
 | Package | Purpose | When to Use |
-|---------|---------|-------------|
-| **[InstantAIGate.Core](https://www.nuget.org/packages/InstantAIGate.Core/)** | **Contracts & DTOs for building custom clients.** Contains strongly-typed DTOs (`InstantAIGate.Core.Dtos.*`), exceptions (`ContextOverflowException`), and hub contracts (`IGatewayHub`, `IGatewayHubAdmin`). | Use when implementing a custom transport layer, low-level SignalR integration, or Control Plane (`IGatewayHubAdmin`) tooling without taking on SDK abstractions. |
-| **[InstantAIGate.Client](https://www.nuget.org/packages/InstantAIGate.Client/)** | **Ready-to-use SDK for connecting to the gateway.** Built on top of `InstantAIGate.Core`, providing a shared SignalR connection, capability-segregated clients, and reusable KV-cache strategies. | Use in .NET applications that need immediate, production-ready Data Plane integration without wiring `HubConnection` boilerplate manually. |
+| --- | --- | --- |
+| **InstantAIGate.Core**<br/>[![InstantAIGate.Core NuGet](https://img.shields.io/nuget/v/InstantAIGate.Core?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Core/) | **Contracts & DTOs.** Strongly-typed DTOs (`InstantAIGate.Core.Dtos.*`), exceptions (`ContextOverflowException`), and hub contracts (`IGatewayHub`, `IGatewayHubAdmin`). | Use when building a custom SignalR transport layer or Control Plane (`IGatewayHubAdmin`) tooling without SDK abstractions. |
+| **InstantAIGate.Client**<br/>[![InstantAIGate.Client NuGet](https://img.shields.io/nuget/v/InstantAIGate.Client?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Client/) | **Official .NET 10 SDK.** Built on `InstantAIGate.Core`; provides shared SignalR connection management, capability-segregated clients, pluggable KV-cache strategies, and checkpointed Map-Reduce orchestration. | Use in .NET applications for immediate, production-ready Data Plane integration (`services.AddInstantAIGateClient(...)`). |
 
 #### What `InstantAIGate.Client` Provides
-- **Transport Plane (`IGatewayConnection`):** Lazy, thread-safe SignalR connection management, Bearer API key authentication, automatic reconnect backoff, and `GatewayOperationalStatus.Ready` gating.
-- **Capability Clients:**
-  - `IChatClient` / `IChatClientFactory` — multimodal `ChatMessage` streaming (`StreamAsync` / `CompleteAsync`) and plain-string extensions, with structured `ContextOverflowReport` exception mapping.
-  - `IGatewayEmbeddingClient` — single and batch dense vector generation returning `EmbeddingResponse`, with optional lazy dimension validation (`ExpectedEmbeddingDimension`).
-  - `IGatewayTelemetryClient` — read-only Data Plane queries (`GetGatewayStatusAsync`, `GetActiveModelDetailsAsync`, `GetLoadedModelsDetailsAsync`, `GetSessionTokenCountAsync`).
-- **Pluggable KV-Cache Strategies (`IChatContextStrategy`):** Built-in `Stateless` (destroy per turn), `Conversational` (retain until disposal), and `Checkpointed` (pin and rollback prefix via `RollbackSession`) lifecycle strategies, plus DI registration via `services.AddInstantAIGateClient(...)`.
+- **Shared Transport (`IGatewayConnection`):** Thread-safe, lazy SignalR connection management, Bearer API key authentication, configurable reconnect backoff, and `GatewayOperationalStatus.Ready` gating.
+- **Chat & Streaming (`IChatClient` / `IChatClientFactory`):** Multimodal `ChatMessage` and plain-string extensions (`CompleteAsync`, callback `StreamAsync`, and pull-based `IAsyncEnumerable<string> StreamAsync`), with structured `ContextOverflowReport` → `ContextOverflowException` mapping.
+- **Checkpointed Map-Reduce (`IChatMapReduceClient`):** Declarative pipeline (`ChatMapReduceRequest`) that warms up and pins a shared KV-cache prefix, maps independent chunks with verified rollback, performs hierarchical tree reduction (`MaxAggregatedChars`, `ReduceGroupSize`), streams the final synthesis, reports `MapReduceProgress`, and recovers transparently from mid-pipeline session loss.
+- **Pluggable KV-Cache Strategies (`IChatContextStrategy`):**
+  - `StatelessChatContextStrategy` (`ChatContextPolicy.Stateless`) — joins a fresh session per turn and hard-destroys it immediately.
+  - `ConversationalChatContextStrategy` (`ChatContextPolicy.Conversational`) — retains KV-cache across turns and soft-releases via `LeaveSession` on disposal.
+  - `CheckpointedChatContextStrategy` — pins a shared warm-up prefix, verifies every rollback against `GetSessionTokenCount`, and throws `GatewaySessionLostException` if cache integrity is compromised.
+- **Embeddings (`IGatewayEmbeddingClient`):** Single (`EmbedAsync`) and sequential batch (`EmbedBatchAsync`) dense vector generation plus `GetDimensionAsync` with optional fail-fast dimension validation (`ExpectedEmbeddingDimension`).
+- **Read-Only Telemetry (`IGatewayTelemetryClient`):** `GetGatewayStatusAsync`, `GetActiveModelDetailsAsync`, `GetLoadedModelsDetailsAsync`, and `GetSessionTokenCountAsync`.
 
->
-> ### Hardware Acceleration & Cross-Platform Execution
->
-> Powered by `llama.cpp` with native **Vulkan** backend integration, InstantAIGate breaks free from vendor lock-in. It delivers hardware-accelerated inference across a vast spectrum of GPUs without requiring heavy proprietary stacks like CUDA:
->
-> - **NVIDIA GPUs:** GeForce, Quadro, Tesla (via Vulkan ICD)
-> - **AMD Radeon GPUs:** RX series, Vega, RDNA architectures
-> - **Intel Arc & Integrated Graphics:** Xe architecture
-> - **CPU Fallback:** Full support on CPU-only environments with configurable concurrency.
->
-> **Supported Platforms:**
->
-> | Platform | Architecture | Runtime |
-> |----------|-------------|---------|
-> | Windows | x64 | `runtimes/win-x64/*.dll` |
-> | Linux | x64 | `runtimes/linux-x64/*.so` |
->
+### Hardware Acceleration & Cross-Platform Execution
+
+Powered by `llama.cpp` with native **Vulkan** backend integration, InstantAIGate avoids proprietary GPU lock-in:
+
+- **NVIDIA GPUs:** GeForce, Quadro, Tesla (via Vulkan ICD)
+- **AMD Radeon GPUs:** RX series, Vega, RDNA architectures
+- **Intel Arc & Integrated Graphics:** Xe architecture
+- **CPU Fallback:** Full support on CPU-only environments via dynamically selected `ggml-cpu-*.dll` / `.so` backends.
+
+| Platform | Architecture | Native Runtime Path |
+| --- | --- | --- |
+| Windows | x64 | `src/InstantAIGate.Native/runtimes/win-x64/*.dll` |
+| Linux | x64 | `src/InstantAIGate.Native/runtimes/linux-x64/*.so*` |
 
 ## Deployment
 
-- **Windows Service:** Install/uninstall scripts provided in `deploy/windows-service/`.
+- **Prebuilt Binary Archive:** Download the signed self-contained archive from GitHub Releases, configure `appsettings.json`, and run `InstantAIGate.Server.exe`.
+- **Windows Service:** Install/uninstall scripts in `deploy/windows-service/` (also copied to server publish output).
 - **Docker:** `Dockerfile` and `docker-compose.yml` in `deploy/docker/` for containerized Linux deployment.
-- **Standalone:** Self-contained single-file publish via `dotnet publish`.
+- **From Source:** `dotnet publish src/InstantAIGate.Server/InstantAIGate.Server.csproj -c Release -r win-x64 --self-contained true` (or `linux-x64`).
 
-
-## ⚠️ Versioning & Stability Policy 
+## Versioning & Stability Policy
 
 InstantAIGate follows a pragmatic variant of [Semantic Versioning](https://semver.org/).
 
 ### Pre-2.0 Status
 Until version `2.0.0` is released, the public API and wire contract are not frozen. Breaking changes to SignalR hub methods or the native boundary may be introduced in **minor** releases. The `1.x` line is a stabilization track.
 
-### Version Components
 | Segment | Meaning |
-|---------|---------|
-| **Major** (`2.x.y`) | Reserved for the first stable release (2.0.0). Subsequent major updates reflect fundamental architectural shifts or major roadmap milestones. |
+| --- | --- |
+| **Major** (`2.x.y`) | Reserved for the first stable release (`2.0.0`) and subsequent fundamental architectural shifts. |
 | **Minor** (`x.Y.0`) | New features and behavioral changes that **may affect client applications**. Review the Integration Guide before upgrading. |
-| **Patch** (`x.y.Z`) | Bug fixes that **do not alter the integration rules**. Existing DTOs retain their shape. Safe to upgrade. |
+| **Patch** (`x.y.Z`) | Bug fixes that **do not alter integration rules**. Existing DTOs retain their shape. Safe to upgrade. |
 
 The NuGet packages **`InstantAIGate.Core`** and **`InstantAIGate.Client`** are versioned and released together as the primary stability boundary for downstream .NET consumers.
 
-
-## 📄 License & Trademark
+## License & Trademark
 
 Copyright (c) 2026 Instancium™ (https://instancium.com). All rights reserved.
 
 ### Source Code License
-This project's source code is licensed under the **Apache License 2.0**. See the [LICENSE](LICENSE.txt) file for the full text.
+This project's source code is licensed under the **Apache License 2.0**. See [`LICENSE.txt`](LICENSE.txt) for the full text.
 
 ### Third-Party Dependencies
-For a comprehensive list of dependencies, models, and their respective licenses, please refer to the [Third-Party Notices & Licenses](THIRD-PARTY-NOTICES.md) document.
+For a comprehensive list of dependencies, native runtimes, app-local Microsoft CRT notices, and model licenses, refer to [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
 
 ### Branding & Trademark
-The "InstantAIGate" name, logos, and branding assets (in the `media` directory) are the exclusive property of Instancium and are licensed under the [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/) license. They may be used solely to refer to this original project without modification or commercial implication.
+The "InstantAIGate" name, logos, and branding assets (in `media/`) are the exclusive property of Instancium and are licensed under [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/). They may be used solely to refer to this original project without modification or commercial implication.

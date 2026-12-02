@@ -2,7 +2,7 @@
 
 - Redist version: `x64`
 - Source: `C:\Program Files\Microsoft Visual Studio\18\Community\VC\Redist\MSVC\14.51.36231\x64\Microsoft.VC145.CRT`
-- Verified (UTC): 2026-12-01 14:50:52
+- Verified (UTC): 2026-12-02 07:58:20
 - Signature: Windows Authenticode (embedded) or Catalog (.cat), Status=Valid,
   signer=Microsoft Corporation / Microsoft Windows (O=Microsoft Corporation).
   Catalog trust is verified on the build machine's Windows catalog store.
