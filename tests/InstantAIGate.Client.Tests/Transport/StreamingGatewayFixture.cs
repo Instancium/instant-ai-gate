@@ -70,6 +70,9 @@ public sealed class StubGatewayScript
 /// and keeps the fixture warning-free under the release warnings-as-errors gate. The host is
 /// built in the constructor and started lazily on first client creation so the fixture stays
 /// synchronous to construct while all I/O remains asynchronous.
+/// WHY SHARED CONNECTIONS: connection-scoped behavior (the D2 turn gate) can only be exercised
+/// when several chat clients multiplex one transport, so the fixture exposes connection creation
+/// separately from client creation.
 /// </summary>
 public sealed class StreamingGatewayFixture : IAsyncDisposable
 {
@@ -107,7 +110,7 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
     public StubGatewayScript Script { get; } = new();
 
     /// <summary>
-    /// Creates a chat client backed by a started, in-memory gateway connection.
+    /// Creates a chat client backed by a dedicated started, in-memory gateway connection.
     /// The connection lifetime is owned by the fixture; dispose the client to release its session.
     /// </summary>
     /// <param name="strategy">The KV-cache context strategy under test.</param>
@@ -117,7 +120,18 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
         IChatContextStrategy strategy,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(strategy);
+        IGatewayConnection connection = await CreateSharedConnectionAsync(cancellationToken).ConfigureAwait(false);
+        return CreateChatClientOn(connection, strategy);
+    }
+
+    /// <summary>
+    /// Creates a started, in-memory gateway connection that can be multiplexed by several chat
+    /// clients, enabling connection-scoped semantics (turn gating, reconnect identity) in tests.
+    /// </summary>
+    /// <param name="cancellationToken">A token to cancel host and connection startup.</param>
+    /// <returns>A connected <see cref="IGatewayConnection"/> owned by the fixture.</returns>
+    public async Task<IGatewayConnection> CreateSharedConnectionAsync(CancellationToken cancellationToken = default)
+    {
         TestServer server = await GetStartedServerAsync(cancellationToken).ConfigureAwait(false);
 
         var options = new GatewayOptions
@@ -138,11 +152,20 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
 
         await connection.StartAsync(cancellationToken).ConfigureAwait(false);
         _connections.Add(connection);
+        return new StubGatewayConnection(connection, options);
+    }
 
-        return new GatewayChatClient(
-            new StubGatewayConnection(connection, options),
-            strategy,
-            NullLogger<GatewayChatClient>.Instance);
+    /// <summary>
+    /// Creates a chat client on a caller-supplied connection without starting a new transport.
+    /// </summary>
+    /// <param name="connection">The shared gateway connection to multiplex.</param>
+    /// <param name="strategy">The KV-cache context strategy under test.</param>
+    /// <returns>A <see cref="GatewayChatClient"/> bound to <paramref name="connection"/>.</returns>
+    public GatewayChatClient CreateChatClientOn(IGatewayConnection connection, IChatContextStrategy strategy)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(strategy);
+        return new GatewayChatClient(connection, strategy, NullLogger<GatewayChatClient>.Instance);
     }
 
     /// <inheritdoc />
