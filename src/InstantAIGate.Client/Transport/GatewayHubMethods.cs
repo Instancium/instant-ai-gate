@@ -23,6 +23,8 @@ internal static class GatewayHubMethods
     internal const string GetLoadedModelsDetailsAsync = nameof(IGatewayHub.GetLoadedModelsDetailsAsync);
     internal const string GenerateEmbeddingsAsync = nameof(IGatewayHub.GenerateEmbeddingsAsync);
     internal const string GetEmbeddingDimensionAsync = nameof(IGatewayHub.GetEmbeddingDimensionAsync);
+    internal const string SubscribeToModelDownload = nameof(IGatewayHub.SubscribeToModelDownload);
+    internal const string UnsubscribeFromModelDownload = nameof(IGatewayHub.UnsubscribeFromModelDownload);
 
     internal const string ReceiveTokenDelta = "ReceiveTokenDelta";
     internal const string ReceiveError = "ReceiveError";
@@ -33,7 +35,8 @@ internal static class GatewayHubMethods
     /// Operational status push emitted on connect and on every gateway state transition.
     /// WHY SUBSCRIBE INSTEAD OF POLL: the server already broadcasts transitions immediately,
     /// so a client-side cache fed by this callback removes a readiness RPC from every turn
-    /// without introducing staleness.
+    /// without introducing staleness, and the model transfer watch consumes download progress
+    /// from the same push without a second channel.
     /// </summary>
     internal const string ReceiveGatewayStatus = "ReceiveGatewayStatus";
 }

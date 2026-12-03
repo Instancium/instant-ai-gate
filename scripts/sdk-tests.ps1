@@ -1,0 +1,1 @@
+dotnet test --project ..\tests\InstantAIGate.Client.Tests\InstantAIGate.Client.Tests.csproj
