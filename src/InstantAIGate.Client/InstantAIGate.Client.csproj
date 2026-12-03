@@ -19,8 +19,6 @@
 		<PackageReadmeFile>README.md</PackageReadmeFile>
 	</PropertyGroup>
 	<ItemGroup>
-		<!-- WHY: unit tests must exercise internal seams (session commands, reconnect verification,
-         connection turn gate, error classifier) without widening the public API surface of the SDK. -->
 		<InternalsVisibleTo Include="InstantAIGate.Client.Tests" />
 	</ItemGroup>
 	<ItemGroup>

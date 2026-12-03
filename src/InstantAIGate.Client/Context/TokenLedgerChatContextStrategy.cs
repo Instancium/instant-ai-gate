@@ -1,0 +1,180 @@
+namespace InstantAIGate.Client.Context;
+
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+/// <summary>
+/// KV-cache strategy that retains the session across turns and maintains a verified per-turn token
+/// ledger, enabling context surgery without any server-side turn metadata.
+/// <para>
+/// LEDGER CONTRACT: the first sealed turn is treated as the shared system prefix and its end is
+/// exposed through <see cref="PrefixEndPos"/>; every later turn appends a
+/// <see cref="SessionTurnTokenSpan"/> whose start equals the previous verified end. Each seal reads
+/// GetSessionTokenCount once (one additional RPC per turn) and rejects any shortfall against the
+/// ledger baseline, because a decrease can only mean eviction or an external mutation. Deriving the
+/// start position from the ledger instead of querying it keeps the per-turn cost at a single read.
+/// </para>
+/// <para>
+/// INTEGRITY: reconnect detection and post-reconnect verification are delegated to
+/// <see cref="SessionReconnectGuard"/>; a failed verification latches the strategy so a polluted
+/// cache can never be reused silently. The verification baseline is nullable on purpose: before the
+/// first seal there is nothing to verify, and passing a zero baseline would make the guard issue a
+/// pointless verification read on the very first join. After any surgery mutation the ledger must
+/// be invalidated through the internal hooks, otherwise stale spans would address token ranges
+/// that no longer exist.
+/// </para>
+/// <para>
+/// TESTABILITY: lifecycle RPCs flow through the internal <see cref="IGatewaySessionCommands"/> seam;
+/// the internal constructor accepts a factory so unit tests can substitute a deterministic fake.
+/// The public parameterless constructor preserves production behavior.
+/// Not thread-safe: owned by a single chat client that serializes turns.
+/// </para>
+/// </summary>
+public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy
+{
+    private readonly SessionReconnectGuard _guard = new();
+    private readonly Func<IChatSessionScope, IGatewaySessionCommands> _commandsFactory;
+    private readonly List<SessionTurnTokenSpan> _turnSpans = [];
+    private int _pastTokens;
+    private int _nextTurnIndex;
+    private int? _turnStartPos;
+    private int? _prefixEndPos;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TokenLedgerChatContextStrategy"/> class
+    /// bound to the live SignalR hub transport.
+    /// </summary>
+    public TokenLedgerChatContextStrategy()
+        : this(null)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a new instance with an explicit session-commands factory (test seam).
+    /// WHY internal: the seam type is internal by design and must not leak into the public API surface.
+    /// </summary>
+    /// <param name="commandsFactory">
+    /// Factory resolving the commands adapter from the active scope, or <c>null</c> for the default hub adapter.
+    /// </param>
+    internal TokenLedgerChatContextStrategy(Func<IChatSessionScope, IGatewaySessionCommands>? commandsFactory)
+    {
+        _commandsFactory = commandsFactory ?? HubGatewaySessionCommands.FromScope;
+    }
+
+    /// <summary>
+    /// Gets a read-only view of the recorded turn spans for the current ledger generation.
+    /// Cleared by surgery invalidation; the system prefix is tracked separately.
+    /// </summary>
+    public IReadOnlyList<SessionTurnTokenSpan> TurnSpans => _turnSpans.AsReadOnly();
+
+    /// <summary>
+    /// Gets the last verified cached token count for the session.
+    /// </summary>
+    public int PastTokens => _pastTokens;
+
+    /// <summary>
+    /// Gets the end position of the first sealed turn (the shared system prefix), or <c>null</c>
+    /// before the first turn is sealed or after a full reset.
+    /// WHY SEPARATE FROM SPANS: surgery removes conversation turns but must preserve the prefix,
+    /// so the prefix boundary has to survive turn-ledger invalidation.
+    /// </summary>
+    public int? PrefixEndPos => _prefixEndPos;
+
+    /// <inheritdoc />
+    public async Task PrepareTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        IGatewaySessionCommands commands = _commandsFactory(scope);
+
+        // WHY NULLABLE: a zero baseline is not a verification target. Passing 0 would make the
+        // guard read the token count on the first join, adding an RPC that verifies nothing.
+        int? verificationBaseline = _pastTokens > 0 ? _pastTokens : null;
+        await _guard.EnsureJoinedAsync(
+            commands,
+            scope.SessionId,
+            scope.RepoId,
+            verificationBaseline,
+            cancellationToken).ConfigureAwait(false);
+
+        _turnStartPos = _pastTokens;
+    }
+
+    /// <inheritdoc />
+    public async Task SealTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        if (!_guard.IsJoined || _guard.IsFaulted || _turnStartPos is not int start)
+        {
+            return;
+        }
+
+        IGatewaySessionCommands commands = _commandsFactory(scope);
+        int actual = await commands.GetTokenCountAsync(scope.SessionId, cancellationToken).ConfigureAwait(false);
+
+        // WHY strict: ledger turns only append tokens. Any decrease means the session was evicted
+        // or mutated outside this client, so the recorded spans can no longer be trusted.
+        if (actual < start)
+        {
+            _guard.Fault();
+            throw new GatewaySessionLostException(
+                scope.SessionId,
+                $"the server retains {actual} tokens, which is below the ledger turn start {start}. " +
+                "The session was evicted or its KV-cache was mutated outside this client.");
+        }
+
+        _turnSpans.Add(new SessionTurnTokenSpan(_nextTurnIndex++, start, actual));
+        _prefixEndPos ??= actual;
+        _pastTokens = actual;
+        _turnStartPos = null;
+    }
+
+    /// <inheritdoc />
+    public async Task CloseAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(scope);
+        if (!_guard.IsJoined)
+        {
+            return;
+        }
+
+        try
+        {
+            IGatewaySessionCommands commands = _commandsFactory(scope);
+            await commands.LeaveAsync(scope.SessionId, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _guard.Reset();
+            InvalidateAll(0);
+        }
+    }
+
+    /// <summary>
+    /// Drops recorded turn spans after a mutation that preserved the system prefix, re-baselining
+    /// the ledger to a caller-verified token count.
+    /// WHY internal: only the surgery component may invalidate the ledger, and it must supply a
+    /// count it verified against the gateway rather than an assumed value.
+    /// </summary>
+    /// <param name="verifiedPastTokens">Token count read from the gateway after the mutation.</param>
+    internal void InvalidateTurns(int verifiedPastTokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(verifiedPastTokens);
+        _turnSpans.Clear();
+        _nextTurnIndex = 0;
+        _pastTokens = verifiedPastTokens;
+        _turnStartPos = null;
+    }
+
+    /// <summary>
+    /// Drops turn spans and the system prefix boundary after a mutation that destroyed the session
+    /// content, such as a full reset.
+    /// </summary>
+    /// <param name="verifiedPastTokens">Token count read from the gateway after the mutation.</param>
+    internal void InvalidateAll(int verifiedPastTokens)
+    {
+        InvalidateTurns(verifiedPastTokens);
+        _prefixEndPos = null;
+    }
+}
