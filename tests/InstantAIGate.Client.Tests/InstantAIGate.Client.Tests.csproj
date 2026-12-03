@@ -6,7 +6,7 @@
 	<Nullable>enable</Nullable>
 	<IsPackable>false</IsPackable>
 	<OutputType>Exe</OutputType>
-	<Version>1.8.0</Version>
+	<Version>1.7.0</Version>
 	<UseVSTest>false</UseVSTest>
 	<UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
 	<TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
