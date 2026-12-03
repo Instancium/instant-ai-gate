@@ -14,30 +14,25 @@ using InstantAIGate.Core.Dtos.Inference;
 /// exposed through <see cref="PrefixEndPos"/>; every later turn appends a
 /// <see cref="SessionTurnTokenSpan"/> whose start equals the previous verified end. Each seal reads
 /// GetSessionTokenCount once (one additional RPC per turn) and rejects any shortfall against the
-/// ledger baseline, because a decrease can only mean eviction or an external mutation. Deriving the
-/// start position from the ledger instead of querying it keeps the per-turn cost at a single read.
+/// ledger baseline, because a decrease can only mean eviction or an external mutation.
 /// </para>
 /// <para>
 /// TURN CONTENT: the strategy retains both sides of every turn through
 /// <see cref="IChatTurnObserver"/> — the submitted message and the assistant response. WHY:
 /// compaction distills the conversation, and the Data Plane returns neither turn text nor turn
 /// boundaries. Entries are nullable because a custom chat client may not notify the observer, or
-/// a turn may fail before producing a response; surgery must then refuse to distill rather than
-/// fabricate content.
+/// a turn may fail before producing a response; surgery must then refuse to distill.
 /// </para>
 /// <para>
 /// INTEGRITY: reconnect detection and post-reconnect verification are delegated to
 /// <see cref="SessionReconnectGuard"/>; a failed verification latches the strategy so a polluted
 /// cache can never be reused silently. The verification baseline is nullable on purpose: before the
 /// first seal there is nothing to verify, and passing a zero baseline would make the guard issue a
-/// pointless verification read on the very first join. After any surgery mutation the ledger must
-/// be invalidated through the internal hooks, otherwise stale spans would address token ranges
-/// that no longer exist.
+/// pointless verification read on the very first join.
 /// </para>
 /// <para>
 /// TESTABILITY: lifecycle RPCs flow through the internal <see cref="IGatewaySessionCommands"/> seam;
 /// the internal constructor accepts a factory so unit tests can substitute a deterministic fake.
-/// The public parameterless constructor preserves production behavior.
 /// Not thread-safe: owned by a single chat client that serializes turns.
 /// </para>
 /// </summary>
@@ -78,7 +73,6 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
 
     /// <summary>
     /// Gets a read-only view of the recorded turn spans for the current ledger generation.
-    /// Cleared by surgery invalidation; the system prefix is tracked separately.
     /// </summary>
     public IReadOnlyList<SessionTurnTokenSpan> TurnSpans => _turnSpans.AsReadOnly();
 
@@ -97,15 +91,12 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
 
     /// <summary>
     /// Gets the message recorded for each ledger turn, positionally aligned with <see cref="TurnSpans"/>.
-    /// WHY internal AND NULLABLE: only the surgery component replays or distills turn content, and a
-    /// null entry means the owning client never notified the observer.
     /// </summary>
     internal IReadOnlyList<ChatMessage?> TurnMessages => _turnMessages.AsReadOnly();
 
     /// <summary>
     /// Gets the assistant response recorded for each ledger turn, positionally aligned with
-    /// <see cref="TurnSpans"/>. A null entry means the turn failed before completing or the owning
-    /// client never notified the observer, so the transcript is incomplete.
+    /// <see cref="TurnSpans"/>. A null entry means the transcript is incomplete.
     /// </summary>
     internal IReadOnlyList<string?> TurnResponses => _turnResponses.AsReadOnly();
 
@@ -203,8 +194,6 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
     /// <summary>
     /// Drops recorded turn spans and their transcript after a mutation that preserved the system
     /// prefix, re-baselining the ledger to a caller-verified token count.
-    /// WHY internal: only the surgery component may invalidate the ledger, and it must supply a
-    /// count it verified against the gateway rather than an assumed value.
     /// </summary>
     /// <param name="verifiedPastTokens">Token count read from the gateway after the mutation.</param>
     internal void InvalidateTurns(int verifiedPastTokens)
@@ -222,7 +211,7 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
 
     /// <summary>
     /// Drops the transcript, the prefix boundary, and the session binding after a mutation that
-    /// destroyed the session content, such as a full reset.
+    /// destroyed the session content.
     /// WHY THE BINDING IS RESET: the gateway no longer knows the session, so the next turn must
     /// perform an explicit join instead of reusing the remembered connection identity.
     /// </summary>
@@ -232,5 +221,44 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
         InvalidateTurns(verifiedPastTokens);
         _prefixEndPos = null;
         _guard.Reset();
+    }
+
+    /// <summary>
+    /// Replaces the ledger with retained spans whose positions were rebased after a physical shift,
+    /// preserving their transcript.
+    /// WHY NOT INVALIDATE: dropping retained spans would blind every subsequent surgery call, so a
+    /// second trim could no longer address the turns that survived the first one.
+    /// </summary>
+    /// <param name="verifiedPastTokens">Token count read from the gateway after the mutation.</param>
+    /// <param name="spans">Retained spans with rebased positions and contiguous ordinals.</param>
+    /// <param name="messages">Messages positionally aligned with <paramref name="spans"/>.</param>
+    /// <param name="responses">Responses positionally aligned with <paramref name="spans"/>.</param>
+    internal void RebaselineTurns(
+        int verifiedPastTokens,
+        IReadOnlyList<SessionTurnTokenSpan> spans,
+        IReadOnlyList<ChatMessage?> messages,
+        IReadOnlyList<string?> responses)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(verifiedPastTokens);
+        ArgumentNullException.ThrowIfNull(spans);
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(responses);
+        if (spans.Count != messages.Count || spans.Count != responses.Count)
+        {
+            throw new ArgumentException(
+                "Spans, messages and responses must be positionally aligned.", nameof(spans));
+        }
+
+        _turnSpans.Clear();
+        _turnSpans.AddRange(spans);
+        _turnMessages.Clear();
+        _turnMessages.AddRange(messages);
+        _turnResponses.Clear();
+        _turnResponses.AddRange(responses);
+        _pendingTurnMessage = null;
+        _pendingTurnResponse = null;
+        _nextTurnIndex = spans.Count;
+        _pastTokens = verifiedPastTokens;
+        _turnStartPos = null;
     }
 }
