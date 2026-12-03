@@ -306,9 +306,11 @@ public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
                 hub.Reconnected += OnReconnected;
 
                 // WHY BEFORE PREPARE: content-retaining strategies (the token ledger) must know the
-                // turn message before the turn is sealed, because surgery on FlashAttention / GPU
-                // profiles replays retained turns and the Data Plane never returns turn text.
-                (_strategy as IChatTurnObserver)?.OnTurnStarting(message);
+                // turn message before the turn is sealed, because surgery distills the conversation
+                // and the Data Plane never returns turn text.
+                var turnObserver = _strategy as IChatTurnObserver;
+                turnObserver?.OnTurnStarting(message);
+                StringBuilder? turnText = turnObserver is null ? null : new StringBuilder();
 
                 await _strategy.PrepareTurnAsync(scope, cancellationToken).ConfigureAwait(false);
 
@@ -324,10 +326,18 @@ public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
                 {
                     await foreach (SessionTokenDelta delta in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                     {
+                        turnText?.Append(delta.Content);
                         await onDelta(delta).ConfigureAwait(false);
                     }
 
                     await sendTask.ConfigureAwait(false);
+
+                    // WHY ONLY ON SUCCESS: a failed turn produced no trustworthy response, so the
+                    // ledger must keep it unknown instead of pairing a partial text with the span.
+                    if (turnObserver is not null && turnText is not null)
+                    {
+                        turnObserver.OnTurnCompleted(turnText.ToString());
+                    }
                 }
                 finally
                 {

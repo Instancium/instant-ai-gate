@@ -8,9 +8,9 @@ using InstantAIGate.Core.Dtos.Inference;
 
 /// <summary>
 /// Seam-based unit tests for the token ledger strategy (TZ C1 foundation): contiguous verified
-/// spans, prefix pinning, strict loss detection, reconnect verification, ledger invalidation
-/// hooks used by context surgery, turn-content capture required by rollback-and-re-decode, and
-/// the absence of a pointless verification read on first join.
+/// spans, prefix pinning, strict loss detection, reconnect verification, full turn transcript
+/// capture required by compaction, ledger invalidation hooks, and the absence of a pointless
+/// verification read on first join.
 /// </summary>
 public sealed class TokenLedgerChatContextStrategyTests
 {
@@ -73,7 +73,7 @@ public sealed class TokenLedgerChatContextStrategyTests
     }
 
     [Fact]
-    public async Task SealTurn_CapturesTurnMessageForSurgeryReplay()
+    public async Task SealTurn_CapturesBothSidesOfTurnForCompaction()
     {
         var ct = TestContext.Current.CancellationToken;
         var (strategy, commands) = Create();
@@ -84,21 +84,26 @@ public sealed class TokenLedgerChatContextStrategyTests
 
         commands.TokenCount = 40;
         observer.OnTurnStarting(prefixMessage);
+        observer.OnTurnCompleted("prefix acknowledged");
         await strategy.PrepareTurnAsync(scope, ct);
         await strategy.SealTurnAsync(scope, ct);
 
         commands.TokenCount = 90;
         observer.OnTurnStarting(turnMessage);
+        observer.OnTurnCompleted("answer text");
         await strategy.PrepareTurnAsync(scope, ct);
         await strategy.SealTurnAsync(scope, ct);
 
         Assert.Equal(2, strategy.TurnMessages.Count);
         Assert.Same(prefixMessage, strategy.TurnMessages[0]);
         Assert.Same(turnMessage, strategy.TurnMessages[1]);
+        Assert.Equal(2, strategy.TurnResponses.Count);
+        Assert.Equal("prefix acknowledged", strategy.TurnResponses[0]);
+        Assert.Equal("answer text", strategy.TurnResponses[1]);
     }
 
     [Fact]
-    public async Task SealTurn_WithoutObserverNotification_RecordsNullMessage()
+    public async Task SealTurn_WithoutCompletionNotification_RecordsNullResponse()
     {
         var ct = TestContext.Current.CancellationToken;
         var (strategy, commands) = Create();
@@ -110,6 +115,8 @@ public sealed class TokenLedgerChatContextStrategyTests
 
         Assert.Single(strategy.TurnMessages);
         Assert.Null(strategy.TurnMessages[0]);
+        Assert.Single(strategy.TurnResponses);
+        Assert.Null(strategy.TurnResponses[0]);
     }
 
     [Fact]
@@ -162,12 +169,13 @@ public sealed class TokenLedgerChatContextStrategyTests
         Assert.Single(commands.Calls, c => c.StartsWith("Leave:", StringComparison.Ordinal));
         Assert.Empty(strategy.TurnSpans);
         Assert.Empty(strategy.TurnMessages);
+        Assert.Empty(strategy.TurnResponses);
         Assert.Equal(0, strategy.PastTokens);
         Assert.Null(strategy.PrefixEndPos);
     }
 
     [Fact]
-    public async Task InvalidateTurns_ClearsSpansAndMessagesButKeepsPrefix()
+    public async Task InvalidateTurns_ClearsTranscriptButKeepsPrefix()
     {
         var ct = TestContext.Current.CancellationToken;
         var (strategy, commands) = Create();
@@ -176,11 +184,13 @@ public sealed class TokenLedgerChatContextStrategyTests
 
         commands.TokenCount = 40;
         observer.OnTurnStarting(new ChatMessage("system", "prefix"));
+        observer.OnTurnCompleted("ok");
         await strategy.PrepareTurnAsync(scope, ct);
         await strategy.SealTurnAsync(scope, ct);
 
         commands.TokenCount = 90;
         observer.OnTurnStarting(new ChatMessage("user", "question"));
+        observer.OnTurnCompleted("answer");
         await strategy.PrepareTurnAsync(scope, ct);
         await strategy.SealTurnAsync(scope, ct);
 
@@ -188,12 +198,13 @@ public sealed class TokenLedgerChatContextStrategyTests
 
         Assert.Empty(strategy.TurnSpans);
         Assert.Empty(strategy.TurnMessages);
+        Assert.Empty(strategy.TurnResponses);
         Assert.Equal(55, strategy.PastTokens);
         Assert.Equal(40, strategy.PrefixEndPos);
     }
 
     [Fact]
-    public async Task InvalidateAll_ClearsPrefixBoundary()
+    public async Task InvalidateAll_ClearsPrefixAndForcesRejoin()
     {
         var ct = TestContext.Current.CancellationToken;
         var (strategy, commands) = Create();
@@ -208,6 +219,11 @@ public sealed class TokenLedgerChatContextStrategyTests
         Assert.Empty(strategy.TurnSpans);
         Assert.Equal(0, strategy.PastTokens);
         Assert.Null(strategy.PrefixEndPos);
+
+        // WHY REJOIN: the session was destroyed server-side, so the remembered connection identity
+        // must not suppress the next join.
+        await strategy.PrepareTurnAsync(scope, ct);
+        Assert.Equal(2, commands.Calls.Count(c => c.StartsWith("Join:", StringComparison.Ordinal)));
     }
 
     [Fact]

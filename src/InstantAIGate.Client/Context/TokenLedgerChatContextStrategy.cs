@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 using InstantAIGate.Core.Dtos.Inference;
 
 /// <summary>
-/// KV-cache strategy
+/// KV-cache strategy that retains the session across turns and maintains a verified per-turn token
 /// ledger, enabling context surgery without any server-side turn metadata.
 /// <para>
 /// LEDGER CONTRACT: the first sealed turn is treated as the shared system prefix and its end is
@@ -18,15 +18,15 @@ using InstantAIGate.Core.Dtos.Inference;
 /// start position from the ledger instead of querying it keeps the per-turn cost at a single read.
 /// </para>
 /// <para>
-/// TURN CONTENT: the strategy also retains the message of each turn through
-/// <see cref="IChatTurnObserver"/>. WHY: on FlashAttention / GPU-offload profiles physical shifting
-/// is rejected by the native guard, so surgery must roll back and re-decode the retained turns —
-/// which is impossible without their original text. Entries are nullable because a custom chat
-/// client may not notify the observer; surgery must then refuse to replay rather than fabricate
-/// content.
+/// TURN CONTENT: the strategy retains both sides of every turn through
+/// <see cref="IChatTurnObserver"/> — the submitted message and the assistant response. WHY:
+/// compaction distills the conversation, and the Data Plane returns neither turn text nor turn
+/// boundaries. Entries are nullable because a custom chat client may not notify the observer, or
+/// a turn may fail before producing a response; surgery must then refuse to distill rather than
+/// fabricate content.
 /// </para>
 /// <para>
-/// INTEGRITY:
+/// INTEGRITY: reconnect detection and post-reconnect verification are delegated to
 /// <see cref="SessionReconnectGuard"/>; a failed verification latches the strategy so a polluted
 /// cache can never be reused silently. The verification baseline is nullable on purpose: before the
 /// first seal there is nothing to verify, and passing a zero baseline would make the guard issue a
@@ -47,7 +47,9 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
     private readonly Func<IChatSessionScope, IGatewaySessionCommands> _commandsFactory;
     private readonly List<SessionTurnTokenSpan> _turnSpans = [];
     private readonly List<ChatMessage?> _turnMessages = [];
+    private readonly List<string?> _turnResponses = [];
     private ChatMessage? _pendingTurnMessage;
+    private string? _pendingTurnResponse;
     private int _pastTokens;
     private int _nextTurnIndex;
     private int? _turnStartPos;
@@ -95,10 +97,17 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
 
     /// <summary>
     /// Gets the message recorded for each ledger turn, positionally aligned with <see cref="TurnSpans"/>.
-    /// WHY internal AND NULLABLE: only the surgery component replays turn content, and a null entry
-    /// means the owning client never notified the observer, so replay must be refused explicitly.
+    /// WHY internal AND NULLABLE: only the surgery component replays or distills turn content, and a
+    /// null entry means the owning client never notified the observer.
     /// </summary>
     internal IReadOnlyList<ChatMessage?> TurnMessages => _turnMessages.AsReadOnly();
+
+    /// <summary>
+    /// Gets the assistant response recorded for each ledger turn, positionally aligned with
+    /// <see cref="TurnSpans"/>. A null entry means the turn failed before completing or the owning
+    /// client never notified the observer, so the transcript is incomplete.
+    /// </summary>
+    internal IReadOnlyList<string?> TurnResponses => _turnResponses.AsReadOnly();
 
     /// <inheritdoc />
     public async Task PrepareTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
@@ -144,7 +153,9 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
 
         _turnSpans.Add(new SessionTurnTokenSpan(_nextTurnIndex++, start, actual));
         _turnMessages.Add(_pendingTurnMessage);
+        _turnResponses.Add(_pendingTurnResponse);
         _pendingTurnMessage = null;
+        _pendingTurnResponse = null;
         _prefixEndPos ??= actual;
         _pastTokens = actual;
         _turnStartPos = null;
@@ -166,7 +177,6 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
         }
         finally
         {
-            _guard.Reset();
             InvalidateAll(0);
         }
     }
@@ -182,7 +192,16 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
     }
 
     /// <summary>
-    /// Drops recorded turn spans and their messages after a mutation that preserved the system
+    /// Explicit implementation capturing the assistant side of the turn before it is sealed.
+    /// </summary>
+    void IChatTurnObserver.OnTurnCompleted(string assistantText)
+    {
+        ArgumentNullException.ThrowIfNull(assistantText);
+        _pendingTurnResponse = assistantText;
+    }
+
+    /// <summary>
+    /// Drops recorded turn spans and their transcript after a mutation that preserved the system
     /// prefix, re-baselining the ledger to a caller-verified token count.
     /// WHY internal: only the surgery component may invalidate the ledger, and it must supply a
     /// count it verified against the gateway rather than an assumed value.
@@ -193,20 +212,25 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChat
         ArgumentOutOfRangeException.ThrowIfNegative(verifiedPastTokens);
         _turnSpans.Clear();
         _turnMessages.Clear();
+        _turnResponses.Clear();
         _pendingTurnMessage = null;
+        _pendingTurnResponse = null;
         _nextTurnIndex = 0;
         _pastTokens = verifiedPastTokens;
         _turnStartPos = null;
     }
 
     /// <summary>
-    /// Drops turn spans, their messages, and the system prefix boundary after a mutation that
+    /// Drops the transcript, the prefix boundary, and the session binding after a mutation that
     /// destroyed the session content, such as a full reset.
+    /// WHY THE BINDING IS RESET: the gateway no longer knows the session, so the next turn must
+    /// perform an explicit join instead of reusing the remembered connection identity.
     /// </summary>
     /// <param name="verifiedPastTokens">Token count read from the gateway after the mutation.</param>
     internal void InvalidateAll(int verifiedPastTokens)
     {
         InvalidateTurns(verifiedPastTokens);
         _prefixEndPos = null;
+        _guard.Reset();
     }
 }
