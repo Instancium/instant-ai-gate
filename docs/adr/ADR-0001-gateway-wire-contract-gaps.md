@@ -1,6 +1,6 @@
 # ADR-0001: Gateway wire-contract gaps deferred to wave 2
 
-- Status: Accepted (deferral)
+- Status: Accepted (deferral). Wave 1 implemented and shipped in `InstantAIGate.Client` 1.8.0.
 - Scope: `InstantAIGate.Core` contracts, `InstantAIGate.Server` hub, `InstantAIGate.Client` SDK
 - Decision owner: Technical Product Owner
 
@@ -40,11 +40,11 @@ inside the client library without fabricating behavior.
 
 - Evidence:
   - `ShiftMemoryRangeAsync` throws `NotSupportedException` under FlashAttention or GPU offload
-	(`llama_memory_can_shift == false`), and the documented fallback is "rollback and re-decode".
+    (`llama_memory_can_shift == false`), and the documented fallback is "rollback and re-decode".
   - `IGatewayHub.SendPromptDelta` accepts no `InferenceSettings`, so a client cannot request
-	decode-only replay (`MaxTokens = 0`) or a fixed seed.
+    decode-only replay (`MaxTokens = 0`) or a fixed seed.
   - `ISessionInferenceManager.AppendSessionTokens` and `GetSessionPrefixTokens` exist in Core but
-	are **not** part of `IGatewayHub`, so there is no wire path to restore a known token sequence.
+    are **not** part of `IGatewayHub`, so there is no wire path to restore a known token sequence.
 - Impact: after a rollback the retained turns can only be replayed as fresh generation, which
   produces new assistant output. A content-identical `Trim` on FlashAttention / GPU profiles is
   therefore impossible from the SDK.
@@ -53,12 +53,12 @@ inside the client library without fabricating behavior.
 
 ## Decision
 
-1. Wave 1 (`1.8.0` release candidates) implements only what the existing primitives support:
+1. Wave 1 (`1.8.0`) implements only what the existing primitives support:
    - `Nuke` — `DestroySession` plus verification that the cached token count is zero.
    - `Trim` on CPU / plain KV-cache profiles — `ShiftSessionCache` plus verification and ledger
-	 rebaselining.
+     rebaselining, so a subsequent trim can still address the surviving turns.
    - `Compact` — distillation through the existing checkpointed Map-Reduce pipeline followed by
-	 session recreation and prefix re-warm-up.
+     session recreation and prefix re-warm-up.
 2. `Trim` on FlashAttention / GPU-offload profiles fails loudly with `NotSupportedException`
    directing the caller to `CompactAsync`. The SDK never silently substitutes regenerated content
    for a promised content-preserving operation.
@@ -66,10 +66,34 @@ inside the client library without fabricating behavior.
 4. G1, G2 and G3 are implemented in wave 2, after the SDK is fully assembled over the existing
    core functionality, as a coordinated Server + Core + Client release.
 
+## Wave 1 outcome
+
+Shipped in `InstantAIGate.Client` 1.8.0:
+
+- Reconnect strictness and post-reconnect token verification for retained sessions, shared by the
+  conversational and checkpointed strategies through one guard component.
+- A connection-scoped streaming turn gate that isolates unaddressed `ReceiveError` pushes (G2
+  stopgap), with the serialization consequence documented on the transport.
+- Terminal-marker-authoritative stream completion, removing silent token loss when the prompt RPC
+  returns before its pushed callbacks are processed.
+- A single internal error classifier for both session-loss retries and queue-capacity retries.
+- A client-maintained per-turn token ledger capturing both sides of every turn, because the Data
+  Plane exposes neither turn boundaries nor turn text.
+- Verified context surgery (`Trim` on CPU profiles, `Compact`, `Nuke`), per-turn diagnostics,
+  bounded-parallel embeddings, read-only Admin Plane telemetry, and push-based download progress.
+
+Every guarantee above is covered by deterministic tests: seam-based unit tests for lifecycle and
+ledger behavior, and in-memory SignalR fixtures for streaming, surgery, and push subscriptions.
+Streaming incrementality is proven by a producer/consumer rendezvous rather than wall-clock
+timing, so the assertion cannot flake on a loaded machine.
+
 ## Consequences
 
 - Consumers on the default server profile (`FlashAttention: true`, `GpuLayerCount: 99`) get
-  `Compact` and `Nuke`, but not `Trim`. This is documented in the capability XML docs.
+  `Compact` and `Nuke`, but not `Trim`. This is documented in the capability XML docs and the
+  package README.
 - The connection-scoped turn gate and the substring-based error classifier remain in place as
   documented stopgaps until G2 lands.
 - Client-side "Stop" remains a local-only cancellation until G1 lands.
+- Wave 2 must version Server, Core and Client together; the SDK cannot adopt a structured error
+  envelope or a replay primitive unilaterally without breaking older servers.

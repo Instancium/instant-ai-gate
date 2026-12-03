@@ -1,37 +1,45 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk">
-	<PropertyGroup>
-		<TargetFramework>net10.0</TargetFramework>
-		<ImplicitUsings>enable</ImplicitUsings>
-		<Nullable>enable</Nullable>
-		<LangVersion>12.0</LangVersion>
-		<IsPackable>true</IsPackable>
-		<GeneratePackageOnBuild>false</GeneratePackageOnBuild>
-		<GenerateDocumentationFile>true</GenerateDocumentationFile>
-		<PackageId>InstantAIGate.Client</PackageId>
-		<Version>1.7.0</Version>
-		<Authors>Instancium</Authors>
-		<Description>Official .NET SignalR client SDK for the InstantAIGate inference gateway with pluggable KV-cache context strategies and checkpointed Map-Reduce orchestration.</Description>
-		<PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
-		<RepositoryType>git</RepositoryType>
-		<RepositoryUrl>https://github.com/Instancium/instant-ai-gate</RepositoryUrl>
-		<PackageTags>ai;llm;inference;gateway;client;signalr;embeddings;map-reduce</PackageTags>
-		<PackageReadmeFile>README.md</PackageReadmeFile>
-	</PropertyGroup>
-	<ItemGroup>
-		<InternalsVisibleTo Include="InstantAIGate.Client.Tests" />
-	</ItemGroup>
-	<ItemGroup>
-		<None Include="README.md" Pack="true" PackagePath="\" />
-		<None Include="..\..\LICENSE" Pack="true" PackagePath="\" Condition="Exists('..\..\LICENSE')" />
-	</ItemGroup>
-	<ItemGroup>
-		<ProjectReference Include="..\InstantAIGate.Core\InstantAIGate.Core.csproj" />
-	</ItemGroup>
-	<ItemGroup>
-		<PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.14" />
-		<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.14" />
-		<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.14" />
-		<PackageReference Include="Microsoft.Extensions.Options" Version="10.0.14" />
-	</ItemGroup>
+  <PropertyGroup>
+	<TargetFramework>net10.0</TargetFramework>
+	<ImplicitUsings>enable</ImplicitUsings>
+	<Nullable>enable</Nullable>
+	<LangVersion>12.0</LangVersion>
+	<IsPackable>true</IsPackable>
+	<GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+	<GenerateDocumentationFile>true</GenerateDocumentationFile>
+	<!-- WHY WARNINGS AS ERRORS: the SDK is a published contract surface. A missing XML doc or a
+		 nullability warning is a consumer-facing defect, so the release build must refuse it
+		 rather than ship it. -->
+	<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+	<!-- WHY AUDIT IS EXEMPT: NuGet vulnerability warnings depend on the external advisory feed
+		 available at restore time, not on this codebase. They must stay visible as warnings
+		 without making the build non-deterministic across machines and feeds. -->
+	<WarningsNotAsErrors>NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors>
+	<PackageId>InstantAIGate.Client</PackageId>
+	<Version>1.7.0</Version>
+	<Authors>Instancium</Authors>
+	<Description>Official .NET SignalR client SDK for the InstantAIGate inference gateway: pluggable KV-cache context strategies, checkpointed Map-Reduce, verified context surgery, turn diagnostics, bounded-parallel embeddings, and opt-in read-only admin telemetry.</Description>
+	<PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+	<RepositoryType>git</RepositoryType>
+	<RepositoryUrl>https://github.com/Instancium/instant-ai-gate</RepositoryUrl>
+	<PackageTags>ai;llm;inference;gateway;client;signalr;embeddings;map-reduce;kv-cache;telemetry</PackageTags>
+	<PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+	<InternalsVisibleTo Include="InstantAIGate.Client.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+	<None Include="README.md" Pack="true" PackagePath="\" />
+	<None Include="..\..\LICENSE" Pack="true" PackagePath="\" Condition="Exists('..\..\LICENSE')" />
+  </ItemGroup>
+  <ItemGroup>
+	<ProjectReference Include="..\InstantAIGate.Core\InstantAIGate.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+	<PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="10.0.14" />
+	<PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.14" />
+	<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.14" />
+	<PackageReference Include="Microsoft.Extensions.Options" Version="10.0.14" />
+  </ItemGroup>
 </Project>
