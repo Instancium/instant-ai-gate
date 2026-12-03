@@ -131,14 +131,13 @@ Quick summary:
 
 The complete SignalR wire contract, SDK usage guide, configuration reference, and recovery patterns are documented in the [**Client Integration Guide**](docs/client_integration_guide.md).
 
-### .NET Integration Packages
-
-InstantAIGate publishes two complementary NuGet packages with distinct responsibilities:
-
-| Package | Purpose | When to Use |
+| &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Package&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Purpose | When to Use |
 | --- | --- | --- |
 | **InstantAIGate.Core**<br/>[![InstantAIGate.Core NuGet](https://img.shields.io/nuget/v/InstantAIGate.Core?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Core/) | **Contracts & DTOs.** Strongly-typed DTOs (`InstantAIGate.Core.Dtos.*`), exceptions (`ContextOverflowException`), and hub contracts (`IGatewayHub`, `IGatewayHubAdmin`). | Use when building a custom SignalR transport layer or Control Plane (`IGatewayHubAdmin`) tooling without SDK abstractions. |
 | **InstantAIGate.Client**<br/>[![InstantAIGate.Client NuGet](https://img.shields.io/nuget/v/InstantAIGate.Client?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Client/) | **Official .NET 10 SDK.** Built on `InstantAIGate.Core`; provides shared SignalR connection management, capability-segregated clients, pluggable KV-cache strategies, and checkpointed Map-Reduce orchestration. | Use in .NET applications for immediate, production-ready Data Plane integration (`services.AddInstantAIGateClient(...)`). |
+| **@instancium/ai-gate**<br/>![npm Roadmap](https://img.shields.io/badge/npm-Roadmap-B45309?style=for-the-badge&logo=npm&logoColor=white) | **TypeScript / JavaScript SDK (Planned).** Built on `@microsoft/signalr`; mirrors Data Plane contracts, discriminated multimodal DTOs, async-iterable streaming, embeddings, and KV-cache context strategies. | Use in Node.js backends, BFF services, and browser-based web apps or dashboards once the `2.0` wire contract is frozen. |
+| **instant-ai-gate-client**<br/>![PyPI Roadmap](https://img.shields.io/badge/PyPI-Roadmap-B45309?style=for-the-badge&logo=pypi&logoColor=white) | **Python SDK (Planned).** `asyncio`-native SignalR client with typed multimodal models, explicit KV-cache strategies (`Stateless`, `Conversational`, `Checkpointed`), streaming generators, and native embeddings. | Use in Python AI/ML pipelines, RAG workflows, agent orchestrators, and enterprise data-science backends once the `2.0` wire contract is frozen. |
+
 
 #### What `InstantAIGate.Client` Provides
 - **Shared Transport (`IGatewayConnection`):** Thread-safe, lazy SignalR connection management, Bearer API key authentication, configurable reconnect backoff, and `GatewayOperationalStatus.Ready` gating.
