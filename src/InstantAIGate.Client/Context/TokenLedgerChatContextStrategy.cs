@@ -4,9 +4,10 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using InstantAIGate.Core.Dtos.Inference;
 
 /// <summary>
-/// KV-cache strategy that retains the session across turns and maintains a verified per-turn token
+/// KV-cache strategy
 /// ledger, enabling context surgery without any server-side turn metadata.
 /// <para>
 /// LEDGER CONTRACT: the first sealed turn is treated as the shared system prefix and its end is
@@ -17,7 +18,15 @@ using System.Threading.Tasks;
 /// start position from the ledger instead of querying it keeps the per-turn cost at a single read.
 /// </para>
 /// <para>
-/// INTEGRITY: reconnect detection and post-reconnect verification are delegated to
+/// TURN CONTENT: the strategy also retains the message of each turn through
+/// <see cref="IChatTurnObserver"/>. WHY: on FlashAttention / GPU-offload profiles physical shifting
+/// is rejected by the native guard, so surgery must roll back and re-decode the retained turns —
+/// which is impossible without their original text. Entries are nullable because a custom chat
+/// client may not notify the observer; surgery must then refuse to replay rather than fabricate
+/// content.
+/// </para>
+/// <para>
+/// INTEGRITY:
 /// <see cref="SessionReconnectGuard"/>; a failed verification latches the strategy so a polluted
 /// cache can never be reused silently. The verification baseline is nullable on purpose: before the
 /// first seal there is nothing to verify, and passing a zero baseline would make the guard issue a
@@ -32,11 +41,13 @@ using System.Threading.Tasks;
 /// Not thread-safe: owned by a single chat client that serializes turns.
 /// </para>
 /// </summary>
-public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy
+public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy, IChatTurnObserver
 {
     private readonly SessionReconnectGuard _guard = new();
     private readonly Func<IChatSessionScope, IGatewaySessionCommands> _commandsFactory;
     private readonly List<SessionTurnTokenSpan> _turnSpans = [];
+    private readonly List<ChatMessage?> _turnMessages = [];
+    private ChatMessage? _pendingTurnMessage;
     private int _pastTokens;
     private int _nextTurnIndex;
     private int? _turnStartPos;
@@ -82,6 +93,13 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy
     /// </summary>
     public int? PrefixEndPos => _prefixEndPos;
 
+    /// <summary>
+    /// Gets the message recorded for each ledger turn, positionally aligned with <see cref="TurnSpans"/>.
+    /// WHY internal AND NULLABLE: only the surgery component replays turn content, and a null entry
+    /// means the owning client never notified the observer, so replay must be refused explicitly.
+    /// </summary>
+    internal IReadOnlyList<ChatMessage?> TurnMessages => _turnMessages.AsReadOnly();
+
     /// <inheritdoc />
     public async Task PrepareTurnAsync(IChatSessionScope scope, CancellationToken cancellationToken = default)
     {
@@ -125,6 +143,8 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy
         }
 
         _turnSpans.Add(new SessionTurnTokenSpan(_nextTurnIndex++, start, actual));
+        _turnMessages.Add(_pendingTurnMessage);
+        _pendingTurnMessage = null;
         _prefixEndPos ??= actual;
         _pastTokens = actual;
         _turnStartPos = null;
@@ -152,8 +172,18 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy
     }
 
     /// <summary>
-    /// Drops recorded turn spans after a mutation that preserved the system prefix, re-baselining
-    /// the ledger to a caller-verified token count.
+    /// Explicit implementation so the public strategy surface stays unchanged while the chat client
+    /// can still hand over turn content.
+    /// </summary>
+    void IChatTurnObserver.OnTurnStarting(ChatMessage message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        _pendingTurnMessage = message;
+    }
+
+    /// <summary>
+    /// Drops recorded turn spans and their messages after a mutation that preserved the system
+    /// prefix, re-baselining the ledger to a caller-verified token count.
     /// WHY internal: only the surgery component may invalidate the ledger, and it must supply a
     /// count it verified against the gateway rather than an assumed value.
     /// </summary>
@@ -162,14 +192,16 @@ public sealed class TokenLedgerChatContextStrategy : IChatContextStrategy
     {
         ArgumentOutOfRangeException.ThrowIfNegative(verifiedPastTokens);
         _turnSpans.Clear();
+        _turnMessages.Clear();
+        _pendingTurnMessage = null;
         _nextTurnIndex = 0;
         _pastTokens = verifiedPastTokens;
         _turnStartPos = null;
     }
 
     /// <summary>
-    /// Drops turn spans and the system prefix boundary after a mutation that destroyed the session
-    /// content, such as a full reset.
+    /// Drops turn spans, their messages, and the system prefix boundary after a mutation that
+    /// destroyed the session content, such as a full reset.
     /// </summary>
     /// <param name="verifiedPastTokens">Token count read from the gateway after the mutation.</param>
     internal void InvalidateAll(int verifiedPastTokens)

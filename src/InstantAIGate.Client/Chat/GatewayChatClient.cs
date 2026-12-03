@@ -305,6 +305,11 @@ public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
                 hub.Closed += OnClosed;
                 hub.Reconnected += OnReconnected;
 
+                // WHY BEFORE PREPARE: content-retaining strategies (the token ledger) must know the
+                // turn message before the turn is sealed, because surgery on FlashAttention / GPU
+                // profiles replays retained turns and the Data Plane never returns turn text.
+                (_strategy as IChatTurnObserver)?.OnTurnStarting(message);
+
                 await _strategy.PrepareTurnAsync(scope, cancellationToken).ConfigureAwait(false);
 
                 Task sendTask = InvokeSendPromptDeltaAsync(
