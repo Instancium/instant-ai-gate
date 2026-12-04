@@ -20,5 +20,15 @@
       "workingDirectory": ".",
       "archiveName": "instant-ai-gate-{version}-win-x64.zip"
     }
-  ]
+  ],
+  "catalog": {
+    "id": "instant-ai-gate",
+    "displayName": "InstantAIGate",
+    "description": "Local AI inference gateway with SignalR transport and chat/map-reduce APIs.",
+    "type": "app",
+    "channel": "stable",
+    "executable": "InstantAIGate.Server.exe",
+    "launchProfile": "background-no-console",
+    "dependencies": []
+  }
 }
