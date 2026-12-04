@@ -17,7 +17,7 @@
 		 without making the build non-deterministic across machines and feeds. -->
     <WarningsNotAsErrors>NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors>
     <PackageId>InstantAIGate.Client</PackageId>
-    <Version>1.9.0-rc.1</Version>
+    <Version>1.9.0-rc.2</Version>
     <Authors>Instancium</Authors>
     <Description>Official .NET SignalR client SDK for the InstantAIGate inference gateway: pluggable KV-cache context strategies, checkpointed Map-Reduce, verified context surgery, turn diagnostics, bounded-parallel embeddings, and opt-in read-only admin telemetry.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
