@@ -20,6 +20,9 @@ public sealed class SignalRPayloadSerializationTests
     {
         new SessionTokenDelta("sess", "chunk", false, null),
         new SessionTokenDelta("sess", string.Empty, true, "stop"),
+        new SessionTokenDelta("sess", string.Empty, true, "cancelled"),
+        new GatewayErrorEnvelope("sess", GatewayErrorCode.SessionNotFound, "Session 'sess' is not active."),
+        new GatewayErrorEnvelope(null, GatewayErrorCode.ModelNotReady, "Server is loading startup model."),
         new ContextOverflowReport("sess", 3870, 200, 256, 4096),
         new GatewayStatusDetails { Status = GatewayOperationalStatus.Ready, ActiveModelId = "model" },
         new DownloadProgress("model", 1024, 2048, 1.0, 50.0f),
@@ -132,6 +135,43 @@ public sealed class SignalRPayloadSerializationTests
     }
 
     [Fact]
+    public void GatewayErrorEnvelope_RoundTrips_PreservingAllFields()
+    {
+        var original = new GatewayErrorEnvelope(
+            "sess-42",
+            GatewayErrorCode.UnsupportedOperation,
+            "Physical KV-cache shift is unsupported on FlashAttention.");
+
+        var json = SerializeAsWireArgument(original);
+        var restored = JsonSerializer.Deserialize<GatewayErrorEnvelope>(json);
+
+        Assert.Equal(original, restored);
+
+        GatewayOperationException opEx = restored!.ToException();
+        Assert.Equal("sess-42", opEx.SessionId);
+        Assert.Equal(GatewayErrorCode.UnsupportedOperation, opEx.ErrorCode);
+        Assert.Equal(original.Message, opEx.Message);
+    }
+
+    [Fact]
+    public void GatewayErrorEnvelope_WithNullSessionId_RoundTripsAndProducesDefaultMessageWhenEmpty()
+    {
+        var original = new GatewayErrorEnvelope(null, GatewayErrorCode.QueueFull, "   ");
+
+        var json = SerializeAsWireArgument(original);
+        var restored = JsonSerializer.Deserialize<GatewayErrorEnvelope>(json);
+
+        Assert.NotNull(restored);
+        Assert.Null(restored!.SessionId);
+        Assert.Equal(GatewayErrorCode.QueueFull, restored.Code);
+
+        GatewayOperationException opEx = GatewayOperationException.FromEnvelope(restored);
+        Assert.Null(opEx.SessionId);
+        Assert.Equal(GatewayErrorCode.QueueFull, opEx.ErrorCode);
+        Assert.False(string.IsNullOrWhiteSpace(opEx.Message));
+    }
+
+    [Fact]
     public void ContextOverflowReport_RoundTrips_PreservingAllFields()
     {
         var original = new ContextOverflowReport("sess-1", 3870, 200, 256, 4096);
@@ -161,7 +201,6 @@ public sealed class SignalRPayloadSerializationTests
     {
         var ex = new ContextOverflowException("sess-9", 100, 20, 30, 4096);
         var restored = ContextOverflowReport.FromException(ex).ToException();
-
         Assert.Equal(ex.SessionId, restored.SessionId);
         Assert.Equal(ex.PastTokens, restored.PastTokens);
         Assert.Equal(ex.IncomingTokens, restored.IncomingTokens);
@@ -181,10 +220,8 @@ public sealed class SignalRPayloadSerializationTests
             Models = [],
             Sessions = []
         };
-
         var json = SerializeAsWireArgument(snapshot);
         var restored = JsonSerializer.Deserialize<DashboardTelemetrySnapshot>(json);
-
         Assert.NotNull(restored);
         Assert.Equal(snapshot.GatewayStatus.Status, restored.GatewayStatus.Status);
         Assert.Empty(restored.Models);

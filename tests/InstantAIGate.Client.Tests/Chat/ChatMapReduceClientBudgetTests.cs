@@ -26,14 +26,11 @@ public sealed class ChatMapReduceClientBudgetTests
         var fakeClient = new ScriptedMapReduceChatClient();
         var factory = new SingleClientFactory(fakeClient);
         var mapReduce = new ChatMapReduceClient(factory, NullLogger<ChatMapReduceClient>.Instance);
-
         bool reduceInvoked = false;
         string? capturedFinalInput = null;
         var observedPhases = new List<MapReducePhase>();
         var progress = new InlineProgress<MapReduceProgress>(p => observedPhases.Add(p.Phase));
 
-        // 2 map chunks, each producing 4,000 chars => 8,003 joined chars > MaxAggregatedChars (6,000),
-        // mirroring the 2-part release pipeline run where ReduceGroupSize defaults to 3.
         fakeClient.EnqueueResponse("warmup-ack");
         fakeClient.EnqueueResponse(new string('A', 4_000));
         fakeClient.EnqueueResponse(new string('B', 4_000));
@@ -74,6 +71,38 @@ public sealed class ChatMapReduceClientBudgetTests
             $"Final prompt received {capturedFinalInput.Length} chars, exceeding MaxAggregatedChars ({request.MaxAggregatedChars}).");
     }
 
+    [Fact]
+    public async Task CompleteAsync_ReduceMakesNoLengthProgress_TerminatesWithoutInfiniteRecursion()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var fakeClient = new ScriptedMapReduceChatClient();
+        var mapReduce = new ChatMapReduceClient(
+            new SingleClientFactory(fakeClient),
+            NullLogger<ChatMapReduceClient>.Instance);
+
+        fakeClient.EnqueueResponse("warmup-ack");
+        fakeClient.EnqueueResponse(new string('A', 4_000));
+        fakeClient.EnqueueResponse(new string('B', 4_000));
+        fakeClient.EnqueueResponse(new string('R', 9_000)); // model failed to shrink below input size
+        fakeClient.EnqueueResponse("final-changelog");
+
+        var request = new ChatMapReduceRequest
+        {
+            WarmupMessage = new ChatMessage("system", "shared prefix"),
+            MapMessages =
+            [
+                new ChatMessage("user", "chunk-1"),
+                new ChatMessage("user", "chunk-2")
+            ],
+            MaxAggregatedChars = 6_000,
+            ReduceGroupSize = 3,
+            FinalPromptFactory = aggregated => new ChatMessage("user", $"final: {aggregated}")
+        };
+
+        string result = await mapReduce.CompleteAsync(request, ct);
+        Assert.Equal("final-changelog", result);
+    }
+
     private sealed class InlineProgress<T> : IProgress<T>
     {
         private readonly Action<T> _onReport;
@@ -93,7 +122,6 @@ public sealed class ChatMapReduceClientBudgetTests
     {
         private readonly Queue<string> _responses = new();
         public string SessionId => "budget-test-session";
-
         public void EnqueueResponse(string text) => _responses.Enqueue(text);
 
         public Task<string> CompleteAsync(ChatMessage message, CancellationToken cancellationToken = default)
@@ -116,37 +144,5 @@ public sealed class ChatMapReduceClientBudgetTests
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-    }
-
-    [Fact]
-    public async Task CompleteAsync_ReduceMakesNoLengthProgress_TerminatesWithoutInfiniteRecursion()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        var fakeClient = new ScriptedMapReduceChatClient();
-        var mapReduce = new ChatMapReduceClient(
-            new SingleClientFactory(fakeClient),
-            NullLogger<ChatMapReduceClient>.Instance);
-
-        fakeClient.EnqueueResponse("warmup-ack");
-        fakeClient.EnqueueResponse(new string('A', 4_000));
-        fakeClient.EnqueueResponse(new string('B', 4_000));
-        fakeClient.EnqueueResponse(new string('R', 9_000)); // model failed to shrink below input size
-        fakeClient.EnqueueResponse("final-changelog");
-
-        var request = new ChatMapReduceRequest
-        {
-            WarmupMessage = new ChatMessage("system", "shared prefix"),
-            MapMessages =
-            [
-                new ChatMessage("user", "chunk-1"),
-            new ChatMessage("user", "chunk-2")
-            ],
-            MaxAggregatedChars = 6_000,
-            ReduceGroupSize = 3,
-            FinalPromptFactory = aggregated => new ChatMessage("user", $"final: {aggregated}")
-        };
-
-        string result = await mapReduce.CompleteAsync(request, ct);
-        Assert.Equal("final-changelog", result);
     }
 }

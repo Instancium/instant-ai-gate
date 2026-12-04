@@ -25,7 +25,7 @@
     "HardwareProfiles": {
       "Default": {
         "GpuLayerCount": 99,
-        "ContextSize": 4096,
+        "ContextSize": 8192,
         "BatchSize": 512,
         "Threads": 8,
         "FlashAttention": true,

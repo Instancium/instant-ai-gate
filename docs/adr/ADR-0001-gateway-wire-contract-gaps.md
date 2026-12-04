@@ -1,99 +1,86 @@
-# ADR-0001: Gateway wire-contract gaps deferred to wave 2
+# ADR-0001: Gateway wire-contract gaps (Wave 1 and Wave 2)
 
-- Status: Accepted (deferral). Wave 1 implemented and shipped in `InstantAIGate.Client` 1.8.0.
-- Scope: `InstantAIGate.Core` contracts, `InstantAIGate.Server` hub, `InstantAIGate.Client` SDK
+- Status: Implemented. Wave 1 shipped in `1.8.0`; Wave 2 (G1, G2, G3) implemented and shipped in `1.9.0`.
+- Scope: `InstantAIGate.Core` contracts, `InstantAIGate.Native` inference, `InstantAIGate.Server` hub, `InstantAIGate.Client` SDK, `InstantAIGate.Cli`
 - Decision owner: Technical Product Owner
 
 ## Context
 
-The SDK release line `1.8.0` is built strictly on top of the **existing** Core/Server surface.
-The governing filter for the gateway product status (Foundation) permits only targeted defect
-fixes and additive integration; changing the wire contract requires a coordinated
-Server + Core + Client release and an explicit decision.
-
-Three gaps were identified while implementing the SDK capabilities. All three are real
-limitations of the published contract, not SDK defects, and none of them can be closed
-inside the client library without fabricating behavior.
+The SDK release line `1.8.0` (Wave 1) was built strictly on top of the existing Core/Server surface.
+Three real limitations of the published wire contract were identified and deferred to a coordinated
+Server + Core + Client + CLI release (Wave 2, `1.9.0`).
 
 ## Gaps
 
 ### G1 — Generation cancellation never reaches the server
 
-- Evidence: `IGatewayHub.SendPromptDelta(string sessionId, ChatMessage deltaMessage)` is declared
-  without a `CancellationToken`, and the Data Plane exposes no stop method.
-  `ForceKillSessionAsync` is Admin-only and destroys the slot and its KV-cache.
-- Impact: a consumer "Stop" action cancels the local enumeration but the server keeps decoding,
-  burning CPU/GPU and occupying the session execution gate.
-- Required change: a new Data Plane method plus honoring cancellation inside the inference loop,
-  with an assessment of the effect on `SessionInferenceManager.AcquireSessionExecutionGateAsync`.
+- Problem: `IGatewayHub.SendPromptDelta` had no Data Plane stop primitive, and `ForceKillSessionAsync`
+  was Admin-only and destroyed the slot and its KV-cache.
+- Resolution in `1.9.0`:
+  - SignalR transport (`GatewayTransportOptions` + `Program.cs` + `appsettings.json`) exposes
+    `MaximumParallelInvocationsPerClient` (default `8`, clamped to `[2, 64]`), guaranteeing that
+    `CancelGeneration` never queues behind an active `SendPromptDelta`.
+  - `Core` adds `TurnCancellationScope` and `BeginTurnCancellation` / `CancelActiveGeneration` on
+    `ISessionInferenceManager` / `SessionInferenceManager`. Cancellation does not acquire
+    `ExecutionGate` (preventing deadlocks) and preserves the session and its KV-cache.
+  - `LlamaInference` links prefill and generation loops to `TurnCancellationScope.Token`, accounts
+    `PastTokens` and `TokenSequence` strictly for decoded batches/tokens (synchronized in `finally`),
+    flushes `BpeStreamDecoder`, and emits `SessionTokenDelta(..., IsDone: true, FinishReason: "cancelled")`.
+  - `IGatewayHub` / `GatewayHub` expose Data Plane RPC `CancelGeneration(string sessionId)`.
+    `GatewayChatClient` and `RemoteGatewayClient` send best-effort `CancelGeneration` notifications
+    when the local `CancellationToken` triggers.
 
 ### G2 — Operational errors carry no addressee and no code
 
-- Evidence: `ReceiveError(string message)` is a bare string. `JoinSession`, `RollbackSession` and
-  `ShiftSessionCache` report domain failures through this callback instead of faulting the RPC.
-- Impact: the SDK cannot route an error to its owning session, so streaming turns on one
-  connection must be serialized (connection-scoped turn gate), and recoverable-error
-  classification still relies on message substrings.
-- Required change: a structured envelope (`SessionId`, error code, message) in Core + Server + SDK.
+- Problem: `ReceiveError(string message)` was a bare string with no session identity and no error code,
+  forcing a connection-wide turn gate (`ConnectionTurnGate`) and substring-based retry heuristics.
+- Resolution in `1.9.0`:
+  - `Core` adds `GatewayErrorCode`, wire-safe `GatewayErrorEnvelope(string? SessionId, GatewayErrorCode Code, string Message)`,
+    and `GatewayOperationException : InvalidOperationException` with `FromEnvelope`.
+  - `IGatewayHubClient.ReceiveError` and all `GatewayHub` error pushes (`JoinSession`, `SendPromptDelta`,
+    `RollbackSession`, `ShiftSessionCache`, `DecodeSessionMessages`) emit `GatewayErrorEnvelope` with
+    deterministic exception-to-code mapping. `LlamaInference` throws `KeyNotFoundException` on missing
+    sessions to match `SessionInferenceManager`.
+  - `GatewayChatClient` filters `GatewayErrorEnvelope` by `SessionId` and faults the turn with
+    `GatewayOperationException.FromEnvelope`. `ConnectionTurnGate` and `ConnectionTurnGateRegistry` are
+    removed, unlocking true concurrent multi-session streaming over a single `IGatewayConnection`.
+  - `GatewayErrorClassifier` replaces substring checks with `GatewayOperationException` (`SessionNotFound`
+    and `QueueFull`), keeping `QueueFullException` and `HubException` capacity checks for embedding RPCs.
+    `RemoteGatewayClient` routes `GatewayErrorEnvelope` per session and retries on `SessionNotFound`.
 
 ### G3 — Faithful KV-cache re-decode is not expressible on the Data Plane
 
-- Evidence:
-  - `ShiftMemoryRangeAsync` throws `NotSupportedException` under FlashAttention or GPU offload
-    (`llama_memory_can_shift == false`), and the documented fallback is "rollback and re-decode".
-  - `IGatewayHub.SendPromptDelta` accepts no `InferenceSettings`, so a client cannot request
-    decode-only replay (`MaxTokens = 0`) or a fixed seed.
-  - `ISessionInferenceManager.AppendSessionTokens` and `GetSessionPrefixTokens` exist in Core but
-    are **not** part of `IGatewayHub`, so there is no wire path to restore a known token sequence.
-- Impact: after a rollback the retained turns can only be replayed as fresh generation, which
-  produces new assistant output. A content-identical `Trim` on FlashAttention / GPU profiles is
-  therefore impossible from the SDK.
-- Required change: either a decode-only replay method accepting a transcript, or a token-restore
-  primitive exposed on the Data Plane.
+- Problem: `ShiftMemoryRangeAsync` throws `NotSupportedException` under FlashAttention or GPU offload
+  (`llama_memory_can_shift == false`), and the Data Plane lacked a decode-only prefill primitive.
+- Resolution in `1.9.0`:
+  - `IInferenceEngine` / `LlamaInference` add `DecodeMessagesAsync(sessionId, messages, ct)`: formats
+    chat template with `add_ass = false`, strips duplicate BOS when `pastTokens > 0`, validates context
+    capacity without generation reserve (`ContextOverflowException`), runs pure prefill (`logits = 0`)
+    without sampling or token generation, and synchronizes `PastTokens` / `TokenSequence`.
+  - `IGatewayHub` / `GatewayHub` expose `DecodeSessionMessages(sessionId, messages)` (rejecting
+    `ImageFileContent` on the remote plane and reporting overflow/errors via `GatewayErrorEnvelope`).
+    The server performs no implicit rollback or history mutation.
+  - `GatewayChatContextSurgery.TrimAsync` executes a strictly client-orchestrated `RollbackRedecode`
+    pipeline under `FlashAttention || GpuLayers > 0`: validates retained transcript completeness before
+    any server call, invokes `RollbackAsync(prefixEnd)` and verifies `GetTokenCountAsync == prefixEnd`,
+    sequentially calls `DecodeMessagesAsync([userMessage, assistantMessage])` while verifying strict
+    token growth (`turnEnd > cursor`), synchronizes the ledger via `InvalidateTurns(cursor)` on mid-way
+    failure, and rebaselines retained spans before returning `ContextSurgeryMechanism.RollbackRedecode`.
 
-## Decision
+## Wave 1 outcome (`1.8.0`)
 
-1. Wave 1 (`1.8.0`) implements only what the existing primitives support:
-   - `Nuke` — `DestroySession` plus verification that the cached token count is zero.
-   - `Trim` on CPU / plain KV-cache profiles — `ShiftSessionCache` plus verification and ledger
-     rebaselining, so a subsequent trim can still address the surviving turns.
-   - `Compact` — distillation through the existing checkpointed Map-Reduce pipeline followed by
-     session recreation and prefix re-warm-up.
-2. `Trim` on FlashAttention / GPU-offload profiles fails loudly with `NotSupportedException`
-   directing the caller to `CompactAsync`. The SDK never silently substitutes regenerated content
-   for a promised content-preserving operation.
-3. `ContextSurgeryMechanism.RollbackRedecode` remains declared and reserved for wave 2.
-4. G1, G2 and G3 are implemented in wave 2, after the SDK is fully assembled over the existing
-   core functionality, as a coordinated Server + Core + Client release.
+- Reconnect strictness and post-reconnect token verification via `SessionReconnectGuard`.
+- Terminal-marker-authoritative stream completion (`StreamCompletionGracePeriod`).
+- Centralized `GatewayErrorClassifier`, client-maintained `TokenLedgerChatContextStrategy`,
+  CPU-profile `Trim`, `Compact`, `Nuke`, per-turn diagnostics, bounded-parallel embeddings,
+  read-only Admin Plane telemetry, and push-based download progress.
 
-## Wave 1 outcome
+## Wave 2 outcome (`1.9.0`)
 
-Shipped in `InstantAIGate.Client` 1.8.0:
-
-- Reconnect strictness and post-reconnect token verification for retained sessions, shared by the
-  conversational and checkpointed strategies through one guard component.
-- A connection-scoped streaming turn gate that isolates unaddressed `ReceiveError` pushes (G2
-  stopgap), with the serialization consequence documented on the transport.
-- Terminal-marker-authoritative stream completion, removing silent token loss when the prompt RPC
-  returns before its pushed callbacks are processed.
-- A single internal error classifier for both session-loss retries and queue-capacity retries.
-- A client-maintained per-turn token ledger capturing both sides of every turn, because the Data
-  Plane exposes neither turn boundaries nor turn text.
-- Verified context surgery (`Trim` on CPU profiles, `Compact`, `Nuke`), per-turn diagnostics,
-  bounded-parallel embeddings, read-only Admin Plane telemetry, and push-based download progress.
-
-Every guarantee above is covered by deterministic tests: seam-based unit tests for lifecycle and
-ledger behavior, and in-memory SignalR fixtures for streaming, surgery, and push subscriptions.
-Streaming incrementality is proven by a producer/consumer rendezvous rather than wall-clock
-timing, so the assertion cannot flake on a loaded machine.
-
-## Consequences
-
-- Consumers on the default server profile (`FlashAttention: true`, `GpuLayerCount: 99`) get
-  `Compact` and `Nuke`, but not `Trim`. This is documented in the capability XML docs and the
-  package README.
-- The connection-scoped turn gate and the substring-based error classifier remain in place as
-  documented stopgaps until G2 lands.
-- Client-side "Stop" remains a local-only cancellation until G1 lands.
-- Wave 2 must version Server, Core and Client together; the SDK cannot adopt a structured error
-  envelope or a replay primitive unilaterally without breaking older servers.
+- All three deferred wire-contract gaps (G1, G2, G3) are closed across Core, Native, Server, Client,
+  and CLI with full unit, transport-fixture, and real-model integration test coverage.
+- Both Wave 1 stopgaps (`ConnectionTurnGate` serialization and substring-based session error matching)
+  have been removed.
+- Consumers on default GPU / FlashAttention profiles now have full verified `Trim` (`RollbackRedecode`),
+  `Compact`, and `Nuke` support, concurrent multi-session multiplexing on one connection, and graceful
+  server-side generation cancellation.

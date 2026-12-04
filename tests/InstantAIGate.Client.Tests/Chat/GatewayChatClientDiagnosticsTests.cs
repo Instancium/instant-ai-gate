@@ -8,6 +8,7 @@ using InstantAIGate.Client.Context;
 using InstantAIGate.Client.Tests.Transport;
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Session;
+using InstantAIGate.Core.Exceptions;
 
 /// <summary>
 /// Contract tests for the per-turn diagnostics surface (TZ C4): the detailed delta stream exposes
@@ -27,9 +28,7 @@ public sealed class GatewayChatClientDiagnosticsTests
             await hub.Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, "pha"));
             await hub.Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, string.Empty, true, "stop"));
         };
-
         await using var client = await fixture.CreateChatClientAsync(new StatelessChatContextStrategy(), ct);
-
         var deltas = new List<ChatTokenDelta>();
         await foreach (ChatTokenDelta delta in client.StreamDetailedAsync(new ChatMessage("user", "prompt"), ct))
         {
@@ -58,37 +57,34 @@ public sealed class GatewayChatClientDiagnosticsTests
             await hub.Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, " world"));
             await hub.Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, string.Empty, true, "stop"));
         };
-
-        // WHY CONVERSATIONAL: the stateless policy destroys the session on seal, which zeroes the
-        // stub token count; the conversational policy retains it so the post-turn read is meaningful.
         await using var client = await fixture.CreateChatClientAsync(new ConversationalChatContextStrategy(), ct);
         fixture.Script.SetTokenCount(client.SessionId, 77);
-
         ChatTurnResult result = await client.CompleteDetailedAsync(new ChatMessage("user", "prompt"), ct);
-
         Assert.Equal("Hello world", result.Text);
         Assert.Equal("stop", result.FinishReason);
         Assert.Equal(77, result.PastTokens);
     }
 
     [Fact]
-    public async Task StreamDetailedAsync_TerminalErrorSurfacesThroughEnumeration()
+    public async Task StreamDetailedAsync_TerminalErrorSurfacesAsGatewayOperationException()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var fixture = new StreamingGatewayFixture();
         fixture.Script.PromptHandler = async (hub, sessionId, _) =>
-            await hub.Clients.Caller.ReceiveError("stub diagnostics failure");
-
+            await hub.Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                sessionId,
+                GatewayErrorCode.InferenceFailed,
+                "stub diagnostics failure"));
         await using var client = await fixture.CreateChatClientAsync(new StatelessChatContextStrategy(), ct);
-
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var exception = await Assert.ThrowsAsync<GatewayOperationException>(async () =>
         {
             await foreach (ChatTokenDelta delta in client.StreamDetailedAsync(new ChatMessage("user", "prompt"), ct))
             {
                 _ = delta;
             }
         });
-
+        Assert.Equal(client.SessionId, exception.SessionId);
+        Assert.Equal(GatewayErrorCode.InferenceFailed, exception.ErrorCode);
         Assert.Contains("stub diagnostics failure", exception.Message, StringComparison.Ordinal);
     }
 }

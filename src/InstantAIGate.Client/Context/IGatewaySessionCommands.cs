@@ -1,15 +1,17 @@
 namespace InstantAIGate.Client.Context;
 
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using InstantAIGate.Core.Dtos.Inference;
 
 /// <summary>
 /// Transport-agnostic seam over the gateway session lifecycle RPCs consumed by
-/// <see cref="IChatContextStrategy"/> implementations.
+/// <see cref="IChatContextStrategy"/> implementations and <see cref="GatewayChatContextSurgery"/>.
 /// WHY: <see cref="IChatSessionScope.Hub"/> exposes a concrete SignalR <c>HubConnection</c>,
-/// so KV-cache verification, reconnect handling, and rollback logic could previously only be
-/// exercised against a live server. Strategies depend on this seam instead; production code
-/// resolves the default hub adapter while unit tests inject a deterministic fake.
+/// so KV-cache verification, reconnect handling, rollback, and re-decode logic could previously
+/// only be exercised against a live server. Strategies and surgery depend on this seam instead;
+/// production code resolves the default hub adapter while unit tests inject a deterministic fake.
 /// The public <see cref="IChatSessionScope"/> contract is intentionally left unchanged.
 /// </summary>
 internal interface IGatewaySessionCommands
@@ -65,7 +67,20 @@ internal interface IGatewaySessionCommands
     Task ShiftAsync(string sessionId, int startPos, int count, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Reads the current cached token count (PastTokens) for the session.
+    /// Prefills the supplied messages directly into the session's KV-cache without generating
+    /// assistant tokens (ADR-0001 G3). Verification of the resulting token count remains the
+    /// caller's responsibility.
+    /// </summary>
+    /// <param name="sessionId">The unique session identifier.</param>
+    /// <param name="messages">The ordered messages to decode into the session KV-cache.</param>
+    /// <param name="cancellationToken">A token to cancel the RPC.</param>
+    Task DecodeMessagesAsync(
+        string sessionId,
+        IReadOnlyList<ChatMessage> messages,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Reads the current cached token count
     /// This is the canonical verification primitive for every lifecycle mutation.
     /// </summary>
     /// <param name="sessionId">The unique session identifier.</param>

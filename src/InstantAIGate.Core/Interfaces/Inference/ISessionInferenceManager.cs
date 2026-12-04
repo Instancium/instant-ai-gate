@@ -1,4 +1,4 @@
-﻿namespace InstantAIGate.Core.Interfaces.Inference;
+namespace InstantAIGate.Core.Interfaces.Inference;
 
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Session;
@@ -19,6 +19,30 @@ public interface ISessionInferenceManager
     bool TryGetSessionRepoId(string sessionId, out string? repoId);
     Task<IDisposable> AcquireSessionExecutionGateAsync(string sessionId, CancellationToken ct = default);
     Task<InferenceContext> GetOrCreateContextAsync(string sessionId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Registers a per-turn cancellation scope for an active session, linked with the supplied
+    /// external cancellation token (such as SignalR <c>ConnectionAborted</c>).
+    /// WHY: enables <see cref="CancelActiveGeneration"/> to signal graceful turn termination without
+    /// acquiring the session execution gate or destroying the session KV-cache (ADR-0001 G1).
+    /// </summary>
+    /// <param name="sessionId">The active session identifier.</param>
+    /// <param name="externalToken">External lifecycle token linked into the returned scope.</param>
+    /// <returns>A disposable scope that detaches itself from the session when disposed.</returns>
+    /// <exception cref="KeyNotFoundException">Thrown when <paramref name="sessionId"/> is not active.</exception>
+    TurnCancellationScope BeginTurnCancellation(string sessionId, CancellationToken externalToken = default);
+
+    /// <summary>
+    /// Signals graceful cancellation of the active generation turn for the specified session.
+    /// Must never acquire the session execution gate (preventing deadlocks with in-flight inference)
+    /// and must never destroy the session or mutate its KV-cache (ADR-0001 G1).
+    /// </summary>
+    /// <param name="sessionId">The target session identifier.</param>
+    /// <returns>
+    /// <c>true</c> if an active turn scope was found and signaled; <c>false</c> if the session does
+    /// not exist or has no active generation turn.
+    /// </returns>
+    bool CancelActiveGeneration(string sessionId);
 
     /// <summary>
     /// KV-CACHE MANAGEMENT ARCHITECTURAL SUMMARY:

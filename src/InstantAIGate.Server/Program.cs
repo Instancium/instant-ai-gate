@@ -19,77 +19,61 @@ public class Program
     public static void Main(string[] args)
     {
         var builder = WebApplication.CreateBuilder(args);
-
         builder.Host.UseWindowsService(options =>
         {
             options.ServiceName = "InstantAIGate.Server";
         });
-
         builder.Services.Configure<StorageSettings>(
             builder.Configuration.GetSection("InstantAIGate:Storage"));
-
         builder.Services.Configure<SessionSettings>(
             builder.Configuration.GetSection(SessionSettings.SectionName));
-
         builder.Services.AddAuthorization(options =>
         {
             options.AddPolicy("GatewayAdmin", policy => policy.RequireRole("Admin"));
             options.AddPolicy("GatewayUser", policy => policy.RequireRole("User", "Admin"));
         });
-
         builder.Services.AddHealthChecks()
             .AddCheck<ModelReadyHealthCheck>("model_ready");
-
         builder.Services.AddInstantAIGateInference();
         builder.Services.AddInstantAIGateSSR();
-
         var gatewayTransportOptions = builder.Configuration
             .GetSection("InstantAIGate:Gateway")
             .Get<GatewayTransportOptions>() ?? new GatewayTransportOptions();
-
         builder.Services.AddSignalR(options =>
         {
             options.MaximumReceiveMessageSize = gatewayTransportOptions.GetEffectiveReceiveMessageSize();
+            options.MaximumParallelInvocationsPerClient = gatewayTransportOptions.GetEffectiveParallelInvocationsPerClient();
             options.EnableDetailedErrors = gatewayTransportOptions.EnableDetailedErrors;
         });
-
         var signalRLoggerProvider = new SignalRLoggerProvider();
         builder.Services.AddSingleton<ILoggerProvider>(signalRLoggerProvider);
         builder.Services.AddHostedService(sp => signalRLoggerProvider);
         builder.Services.AddHostedService<MetricsBroadcasterWorker>();
-
         var downloadChannel = Channel.CreateUnbounded<DownloadJob>();
         builder.Services.AddSingleton<ChannelWriter<DownloadJob>>(downloadChannel.Writer);
         builder.Services.AddSingleton<ChannelReader<DownloadJob>>(downloadChannel.Reader);
         builder.Services.AddHostedService<ModelDownloadWorker>();
-
         builder.Services.Configure<StartupModelSettings>(
             builder.Configuration.GetSection("InstantAIGate:StartupModel"));
         builder.Services.AddSingleton<HardwareProfilePolicy>();
         builder.Services.AddHostedService<ModelStartupWorker>();
-
         var app = builder.Build();
-
         var gatewayHubContext = app.Services.GetRequiredService<IHubContext<GatewayHub, IGatewayHubClient>>();
         signalRLoggerProvider.SetHubContext(gatewayHubContext);
-
         var nativeLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("NativeStreamRedirector");
         InstantAIGate.Native.Logging.NativeStreamRedirector.Initialize(logMessage =>
         {
             nativeLogger.LogDebug("{NativeMessage}", logMessage);
         });
-
         app.UseMiddleware<GatewayExceptionMiddleware>();
         app.UseMiddleware<ApiKeyAuthMiddleware>();
         app.UseAuthorization();
         app.UseBlazorFrameworkFiles();
         app.UseStaticFiles();
-
         app.MapHealthChecks("/health/live", new HealthCheckOptions
         {
             Predicate = _ => false
         });
-
         app.MapHealthChecks("/health/ready", new HealthCheckOptions
         {
             Predicate = check => check.Name == "model_ready",
@@ -100,10 +84,8 @@ public class Program
                 [HealthStatus.Unhealthy] = StatusCodes.Status503ServiceUnavailable
             }
         });
-
         app.MapHub<GatewayHub>("/hub/gateway");
         app.MapFallbackToFile("index.html");
-
         app.Run();
     }
 }

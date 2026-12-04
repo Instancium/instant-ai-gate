@@ -18,10 +18,9 @@ using Microsoft.Extensions.Logging;
 /// session recreation and prefix re-warm-up on recoverable session loss; the streaming final turn
 /// is retried only while no token has been delivered to the caller, preventing duplicate output.
 /// <para>
-/// RECOVERY CLASSIFICATION (D4): the decision whether a failure justifies a buffered retry is
-/// delegated to <see cref="GatewayErrorClassifier"/>, the single source of truth shared by all
-/// SDK clients, so retry policy cannot drift between capabilities and the substring stopgap
-/// has exactly one replacement point when the structured error envelope (G2) lands.
+/// RECOVERY CLASSIFICATION (ADR-0001 G2): the decision whether a failure justifies a buffered retry
+/// is delegated to <see cref="GatewayErrorClassifier"/>, which matches deterministic
+/// <see cref="Core.Dtos.Session.GatewayErrorCode"/> values instead of message substrings.
 /// </para>
 /// </summary>
 public sealed class ChatMapReduceClient : IChatMapReduceClient
@@ -51,6 +50,7 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
         {
             builder.Append(token);
         }
+
         return builder.ToString();
     }
 
@@ -113,6 +113,7 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
                 summaries.Add(trimmed);
             }
         }
+
         return await ReduceSummariesAsync(session, request, summaries, cancellationToken).ConfigureAwait(false);
     }
 
@@ -139,13 +140,11 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
             request.Progress?.Report(new MapReduceProgress(
                 MapReducePhase.Reduce, groupIndex, groupCount,
                 $"Compressing summary group {groupIndex}/{groupCount}..."));
-
             int take = Math.Min(request.ReduceGroupSize, summaries.Count - i);
             string groupText = string.Join("\n- ", summaries.GetRange(i, take));
             ChatMessage prompt = request.ReducePromptFactory is { } factory
                 ? factory(groupText)
                 : new ChatMessage("user", BuildDefaultReducePrompt(groupText));
-
             string compressed = await ExecuteBufferedTurnAsync(session, prompt, request, cancellationToken)
                 .ConfigureAwait(false);
             reduced.Add(compressed.Trim(' ', '\r', '\n', '`'));
@@ -260,11 +259,11 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
     private static string BuildDefaultReducePrompt(string groupText)
     {
         return $"""
-            Combine and compress the following partial review notes into a dense, cohesive summary.
-            Keep all architectural details but remove redundant phrasing.
-            NOTES:
-            - {groupText}
-            """;
+Combine and compress the following partial review notes into a dense, cohesive summary.
+Keep all architectural details but remove redundant phrasing.
+NOTES:
+- {groupText}
+""";
     }
 
     private static void Validate(ChatMapReduceRequest request)
@@ -277,10 +276,12 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
         {
             throw new ArgumentException("At least one map message is required.", nameof(request));
         }
+
         foreach (ChatMessage message in request.MapMessages)
         {
             ArgumentNullException.ThrowIfNull(message, nameof(request));
         }
+
         ArgumentOutOfRangeException.ThrowIfLessThan(request.MaxAggregatedChars, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(request.ReduceGroupSize, 2);
         ArgumentOutOfRangeException.ThrowIfLessThan(request.MaxTurnAttempts, 1);

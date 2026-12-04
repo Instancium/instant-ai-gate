@@ -1,6 +1,7 @@
 namespace InstantAIGate.Client.Tests.Transport;
 
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Session;
@@ -17,8 +18,8 @@ public interface IStubGatewayClient
     /// <summary>Delivers one streamed token delta or the terminal completion marker.</summary>
     Task ReceiveTokenDelta(SessionTokenDelta delta);
 
-    /// <summary>Delivers an operational failure as a bare string, matching the current wire contract.</summary>
-    Task ReceiveError(string message);
+    /// <summary>Delivers a session-addressed operational failure envelope (ADR-0001 G2).</summary>
+    Task ReceiveError(GatewayErrorEnvelope error);
 
     /// <summary>Delivers a context-window overflow report for a session.</summary>
     Task ReceiveContextOverflow(ContextOverflowReport report);
@@ -31,12 +32,12 @@ public interface IStubGatewayClient
 }
 
 /// <summary>
-/// In-process stand-in for the gateway hub, exposing exactly the Data Plane methods the chat
-/// streaming path invokes. Method names intentionally match <c>IGatewayHub</c> so the SDK's
-/// nameof-derived constants resolve against it unchanged.
+/// In-process stand-in for the gateway hub, exposing the Data Plane methods the chat streaming,
+/// cancellation, and context surgery paths invoke. Method names intentionally match <c>IGatewayHub</c>
+/// so the SDK's nameof-derived constants resolve against it unchanged.
 /// WHY A STUB HUB: it proves the SDK transport (concurrent prompt pump, channel completion,
-/// session filtering, error surfacing, cancellation) without a live server or a native model,
-/// and lets each test script the exact server behavior deterministically.
+/// session multiplexing, error routing, graceful cancellation) without a live server or a native
+/// model, and lets each test script the exact server behavior deterministically.
 /// </summary>
 public sealed class StubGatewayHub : Hub<IStubGatewayClient>
 {
@@ -95,6 +96,36 @@ public sealed class StubGatewayHub : Hub<IStubGatewayClient>
     }
 
     /// <summary>
+    /// Records a client-initiated graceful generation cancellation (ADR-0001 G1) and invokes the
+    /// optional scripted handler so tests can release or signal an in-flight prompt.
+    /// </summary>
+    public async Task CancelGeneration(string sessionId)
+    {
+        _script.RecordCancel(sessionId);
+        Func<StubGatewayHub, string, Task>? handler = _script.CancelHandler;
+        if (handler is not null)
+        {
+            await handler(this, sessionId).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Simulates pure KV-cache message prefill (ADR-0001 G3), advancing the scripted token count
+    /// or delegating to the optional scripted handler.
+    /// </summary>
+    public async Task DecodeSessionMessages(string sessionId, IReadOnlyList<ChatMessage> messages)
+    {
+        Func<StubGatewayHub, string, IReadOnlyList<ChatMessage>, Task>? handler = _script.DecodeHandler;
+        if (handler is not null)
+        {
+            await handler(this, sessionId, messages).ConfigureAwait(false);
+            return;
+        }
+
+        _script.SetTokenCount(sessionId, _script.GetTokenCount(sessionId) + (messages.Count * 10));
+    }
+
+    /// <summary>
     /// Executes the test-supplied prompt behavior. When no handler is configured the hub emits an
     /// empty completed turn, so a test that forgets to script a scenario fails on assertions
     /// instead of hanging.
@@ -112,3 +143,4 @@ public sealed class StubGatewayHub : Hub<IStubGatewayClient>
         await handler(this, sessionId, deltaMessage);
     }
 }
+

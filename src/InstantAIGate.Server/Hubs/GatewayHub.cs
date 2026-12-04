@@ -1,4 +1,4 @@
-﻿namespace InstantAIGate.Server.Hubs;
+namespace InstantAIGate.Server.Hubs;
 
 using InstantAIGate.Core.Dtos.Config;
 using InstantAIGate.Core.Dtos.Inference;
@@ -72,7 +72,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
         _logger = logger;
     }
 
-
     [Authorize(Policy = "GatewayUser")]
     public async Task<EmbeddingResponse> GenerateEmbeddingsAsync(string repoId, EmbeddingRequest request)
     {
@@ -141,568 +140,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
         }
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     #region Connection Lifecycle
 
     public override async Task OnConnectedAsync()
@@ -738,16 +175,10 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
-        // ARM GRACE PERIOD: When a connection drops, inform SessionInferenceManager.
-        // It starts a configurable grace period timer (default 30s) for all sessions bound to this connection.
-        // If client reconnects within grace period, KV-cache is preserved seamlessly.
-        // If client does not reconnect, the session is safely evicted.
         _sessionManager.NotifyConnectionDisconnected(Context.ConnectionId);
-
         _logger.LogInformation(
             "Client {ConnectionId} disconnected. Grace period started for its bound sessions.",
             Context.ConnectionId);
-
         await base.OnDisconnectedAsync(exception);
     }
 
@@ -761,39 +192,46 @@ public class GatewayHub : Hub<IGatewayHubClient>
         try
         {
             var snapshot = _stateManager.GetSnapshot();
-
             if (snapshot.Status == GatewayOperationalStatus.ModelDownloading)
             {
                 string progressStr = snapshot.ProgressPercentage.ToString("F1", CultureInfo.InvariantCulture);
-                await Clients.Caller.ReceiveError(
-                    $"Server is downloading startup model '{snapshot.ActiveModelId}' ({progressStr}%). Please wait.");
+                await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                    sessionId,
+                    GatewayErrorCode.ModelNotReady,
+                    $"Server is downloading startup model '{snapshot.ActiveModelId}' ({progressStr}%). Please wait."));
                 return;
             }
 
             if (snapshot.Status == GatewayOperationalStatus.ModelLoading)
             {
-                await Clients.Caller.ReceiveError(
-                    $"Server is loading startup model '{snapshot.ActiveModelId}' into memory. Please wait.");
+                await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                    sessionId,
+                    GatewayErrorCode.ModelNotReady,
+                    $"Server is loading startup model '{snapshot.ActiveModelId}' into memory. Please wait."));
                 return;
             }
 
             if (snapshot.Status == GatewayOperationalStatus.Faulted)
             {
-                await Clients.Caller.ReceiveError($"Server startup failed: {snapshot.ErrorMessage}");
+                await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                    sessionId,
+                    GatewayErrorCode.ModelNotReady,
+                    $"Server startup failed: {snapshot.ErrorMessage}"));
                 return;
             }
-
-            var activeModels = _modelManager.GetActiveModels().ToList();
 
             if (string.IsNullOrWhiteSpace(repoId))
             {
                 var defaultSettings = _modelManager.GetActiveSettings();
                 if (defaultSettings == null || string.IsNullOrWhiteSpace(defaultSettings.RepoId))
                 {
-                    await Clients.Caller.ReceiveError(
-                        "No active model is loaded on Remote Gateway. Server has no model in memory.");
+                    await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                        sessionId,
+                        GatewayErrorCode.ModelNotLoaded,
+                        "No active model is loaded on Remote Gateway. Server has no model in memory."));
                     return;
                 }
+
                 repoId = defaultSettings.RepoId;
             }
             else
@@ -801,8 +239,10 @@ public class GatewayHub : Hub<IGatewayHubClient>
                 var targetSettings = _modelManager.GetModelSettings(repoId) ?? _modelManager.GetActiveSettings(repoId);
                 if (targetSettings == null || !string.Equals(targetSettings.RepoId, repoId, StringComparison.OrdinalIgnoreCase))
                 {
-                    await Clients.Caller.ReceiveError(
-                        $"Requested model '{repoId}' is not active on Remote Gateway.");
+                    await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                        sessionId,
+                        GatewayErrorCode.ModelNotLoaded,
+                        $"Requested model '{repoId}' is not active on Remote Gateway."));
                     return;
                 }
             }
@@ -813,10 +253,17 @@ public class GatewayHub : Hub<IGatewayHubClient>
                 "Client {ConnectionId} joined session {SessionId} for repo {RepoId}",
                 Context.ConnectionId, sessionId, repoId);
         }
+        catch (OperationCanceledException) when (Context.ConnectionAborted.IsCancellationRequested)
+        {
+            _logger.LogDebug("JoinSession for {SessionId} aborted due to client disconnect.", sessionId);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to initialize session {SessionId}", sessionId);
-            await Clients.Caller.ReceiveError(ex.Message);
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                sessionId,
+                ClassifyErrorCode(ex, GatewayErrorCode.SessionMutationFailed),
+                ex.Message));
         }
     }
 
@@ -824,7 +271,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
     public async Task LeaveSession(string sessionId)
     {
         _logger.LogInformation("Client explicitly requested release of session {SessionId}", sessionId);
-
         _sessionManager.UnbindConnection(sessionId);
         await _sessionManager.ReleaseSessionAsync(sessionId, destroySlot: false, Context.ConnectionAborted);
         await Clients.Caller.ReceiveSessionClosed(sessionId);
@@ -834,7 +280,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
     public async Task DestroySession(string sessionId)
     {
         _logger.LogInformation("Client explicitly requested DESTRUCTION of session slot {SessionId}", sessionId);
-
         _sessionManager.UnbindConnection(sessionId);
         await _sessionManager.ReleaseSessionAsync(sessionId, destroySlot: true, Context.ConnectionAborted);
         await Clients.Caller.ReceiveSessionClosed(sessionId);
@@ -843,9 +288,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
     [Authorize(Policy = "GatewayUser")]
     public async Task SendPromptDelta(string sessionId, ChatMessage deltaMessage)
     {
-        // LFI guard: ImageFileContent references a server-side file path.
-        // On the remote plane this is a path-probing / local-file-inclusion vector.
-        // Remote clients must use ImageBase64Content or ImageUrlContent instead.
         if (deltaMessage.Parts.Any(p => p is ImageFileContent))
         {
             _logger.LogWarning(
@@ -895,11 +337,33 @@ public class GatewayHub : Hub<IGatewayHubClient>
             _logger.LogWarning(ex, "Context overflow in session {SessionId}", ex.SessionId);
             await Clients.Caller.ReceiveContextOverflow(ContextOverflowReport.FromException(ex));
         }
+        catch (OperationCanceledException) when (Context.ConnectionAborted.IsCancellationRequested)
+        {
+            _logger.LogDebug("SendPromptDelta for session {SessionId} aborted due to client disconnect.", sessionId);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Inference delta generation error in session {SessionId}", sessionId);
-            await Clients.Caller.ReceiveError($"Inference error: {ex.Message}");
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                sessionId,
+                ClassifyErrorCode(ex, GatewayErrorCode.InferenceFailed),
+                $"Inference error: {ex.Message}"));
         }
+    }
+
+    [Authorize(Policy = "GatewayUser")]
+    public Task CancelGeneration(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return Task.CompletedTask;
+        }
+
+        bool signaled = _sessionManager.CancelActiveGeneration(sessionId);
+        _logger.LogInformation(
+            "Client {ConnectionId} requested graceful cancellation for session {SessionId} (Signaled={Signaled}).",
+            Context.ConnectionId, sessionId, signaled);
+        return Task.CompletedTask;
     }
 
     [Authorize(Policy = "GatewayUser")]
@@ -910,10 +374,17 @@ public class GatewayHub : Hub<IGatewayHubClient>
             await _sessionManager.RollbackToPositionAsync(sessionId, targetPosition, Context.ConnectionAborted);
             _logger.LogDebug("Session {SessionId} rolled back to position {TargetPosition}", sessionId, targetPosition);
         }
+        catch (OperationCanceledException) when (Context.ConnectionAborted.IsCancellationRequested)
+        {
+            _logger.LogDebug("RollbackSession for {SessionId} aborted due to client disconnect.", sessionId);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to rollback session {SessionId}", sessionId);
-            await Clients.Caller.ReceiveError($"Rollback error: {ex.Message}");
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                sessionId,
+                ClassifyErrorCode(ex, GatewayErrorCode.SessionMutationFailed),
+                $"Rollback error: {ex.Message}"));
         }
     }
 
@@ -925,10 +396,61 @@ public class GatewayHub : Hub<IGatewayHubClient>
             await _sessionManager.ShiftMemoryRangeAsync(sessionId, startPos, count, Context.ConnectionAborted);
             _logger.LogDebug("Session {SessionId} cache shifted: start={StartPos}, count={Count}", sessionId, startPos, count);
         }
+        catch (OperationCanceledException) when (Context.ConnectionAborted.IsCancellationRequested)
+        {
+            _logger.LogDebug("ShiftSessionCache for {SessionId} aborted due to client disconnect.", sessionId);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to shift cache for session {SessionId}", sessionId);
-            await Clients.Caller.ReceiveError($"Shift error: {ex.Message}");
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                sessionId,
+                ClassifyErrorCode(ex, GatewayErrorCode.SessionMutationFailed),
+                $"Shift error: {ex.Message}"));
+        }
+    }
+
+    [Authorize(Policy = "GatewayUser")]
+    public async Task DecodeSessionMessages(string sessionId, IReadOnlyList<ChatMessage> messages)
+    {
+        if (messages != null && messages.Any(m => m?.Parts != null && m.Parts.Any(p => p is ImageFileContent)))
+        {
+            _logger.LogWarning(
+                "Remote client {ConnectionId} attempted ImageFileContent in DecodeSessionMessages for session {SessionId}. Rejected.",
+                Context.ConnectionId, sessionId);
+            throw new HubException(
+                "ImageFileContent is not permitted on the remote plane. " +
+                "Use ImageBase64Content or ImageUrlContent instead.");
+        }
+
+        try
+        {
+            ArgumentNullException.ThrowIfNull(messages);
+            await _inferenceEngine.DecodeMessagesAsync(sessionId, messages, Context.ConnectionAborted);
+            _logger.LogDebug(
+                "Decoded {MessageCount} message(s) into KV-cache for session {SessionId}.",
+                messages.Count, sessionId);
+        }
+        catch (ContextOverflowException ex)
+        {
+            _logger.LogWarning(ex, "Context overflow during DecodeSessionMessages in session {SessionId}", ex.SessionId);
+            await Clients.Caller.ReceiveContextOverflow(ContextOverflowReport.FromException(ex));
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                ex.SessionId,
+                GatewayErrorCode.ContextOverflow,
+                $"Decode error: {ex.Message}"));
+        }
+        catch (OperationCanceledException) when (Context.ConnectionAborted.IsCancellationRequested)
+        {
+            _logger.LogDebug("DecodeSessionMessages for {SessionId} aborted due to client disconnect.", sessionId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to decode messages for session {SessionId}", sessionId);
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                sessionId,
+                ClassifyErrorCode(ex, GatewayErrorCode.InferenceFailed),
+                $"Decode error: {ex.Message}"));
         }
     }
 
@@ -973,9 +495,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
     public async Task ForceKillSessionAsync(string sessionId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-
         await _sessionManager.ReleaseSessionAsync(sessionId, destroySlot: true, Context.ConnectionAborted);
-
         _logger.LogWarning(
             "Session {SessionId} was force-killed by admin connection {ConnectionId}.",
             sessionId,
@@ -988,9 +508,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
-
         _logger.LogInformation("Forced garbage collection triggered by admin connection {ConnectionId}.", Context.ConnectionId);
-
         return Task.CompletedTask;
     }
 
@@ -1058,7 +576,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profile);
         bool visionSupport = targetModel?.RequiresVisionProjector ?? false;
         bool embeddingsEnabled = hwProfile.Embeddings || isEmbedding;
-
         var settings = new ModelSettings
         {
             RepoId = repoId,
@@ -1075,7 +592,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
             UseMemoryLock = hwProfile.UseMemoryLock,
             MaxContexts = hwProfile.MaxContexts
         };
-
         _stateManager.SetLoading(repoId, $"Loading model '{repoId}'");
         try
         {
@@ -1165,6 +681,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         {
             throw new HubException("Queue limit must be greater than zero.");
         }
+
         _queueManager.UpdateQueueLimit(limit);
         return Task.CompletedTask;
     }
@@ -1173,192 +690,22 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
     #region Helpers
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    private static GatewayErrorCode ClassifyErrorCode(Exception exception, GatewayErrorCode fallbackCode) =>
+        exception switch
+        {
+            KeyNotFoundException => GatewayErrorCode.SessionNotFound,
+            QueueFullException => GatewayErrorCode.QueueFull,
+            ContextOverflowException => GatewayErrorCode.ContextOverflow,
+            NotSupportedException => GatewayErrorCode.UnsupportedOperation,
+            ArgumentException => GatewayErrorCode.InvalidArgument,
+            _ => fallbackCode
+        };
 
     private ModelSettings BuildModelSettings(CatalogModelEntry targetModel, string? profile)
     {
         bool isEmbedding = HardwareProfilePolicy.IsEmbeddingModel(targetModel.Id, targetModel.Architecture);
         string profileName = _profilePolicy.ResolveProfileName(profile, isEmbedding);
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profileName);
-
         return new ModelSettings
         {
             RepoId = targetModel.Id,

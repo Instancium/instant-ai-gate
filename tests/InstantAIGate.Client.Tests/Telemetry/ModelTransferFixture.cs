@@ -209,6 +209,19 @@ public sealed class ModelTransferFixture : IAsyncDisposable
         }
 
         _connections.Clear();
+
+        if (_startTask is not null)
+        {
+            try
+            {
+                using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await _host.StopAsync(stopCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
         _host.Dispose();
     }
 
@@ -227,7 +240,7 @@ public sealed class ModelTransferFixture : IAsyncDisposable
     /// <summary>
     /// Minimal <see cref="IGatewayConnection"/> over an already-started hub connection.
     /// WHY NOT GatewayConnection: the production transport builds its own HubConnection and cannot
-    /// be pointed at TestServer's in-memory handler.
+    /// be pointed at TestServer's in-memory handler; readiness gating semantics are preserved here.
     /// </summary>
     private sealed class StubTransferConnection : IGatewayConnection
     {

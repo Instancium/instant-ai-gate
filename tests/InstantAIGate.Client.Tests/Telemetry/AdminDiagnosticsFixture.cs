@@ -109,6 +109,19 @@ public sealed class AdminDiagnosticsFixture : IAsyncDisposable
         }
 
         _clients.Clear();
+
+        if (_startTask is not null)
+        {
+            try
+            {
+                using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await _host.StopAsync(stopCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
         _host.Dispose();
     }
 

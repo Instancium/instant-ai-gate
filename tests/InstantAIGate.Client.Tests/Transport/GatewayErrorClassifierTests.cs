@@ -4,14 +4,15 @@ using System;
 using System.IO;
 using InstantAIGate.Client.Context;
 using InstantAIGate.Client.Transport;
+using InstantAIGate.Core.Dtos.Session;
 using InstantAIGate.Core.Exceptions;
 using Microsoft.AspNetCore.SignalR;
 
 /// <summary>
-/// Unit tests for the centralized retry classifier (TZ D4 and C5).
-/// The session-loss matrix pins the exact 1.7.0 behavior, while the capacity matrix covers the
-/// queue-saturation signal used by bounded-parallel embedding batches, including the HubException
-/// wrapper the gateway applies to embedding RPC failures.
+/// Unit tests for the centralized retry classifier (ADR-0001 G2).
+/// Verifies deterministic classification by <see cref="GatewayErrorCode"/> on
+/// <see cref="GatewayOperationException"/> and confirms that bare-string
+/// <see cref="InvalidOperationException"/> substring heuristics are no longer relied upon.
 /// </summary>
 public sealed class GatewayErrorClassifierTests
 {
@@ -19,7 +20,6 @@ public sealed class GatewayErrorClassifierTests
     public void IsRecoverableSessionError_SessionLostException_IsRecoverable()
     {
         var exception = new GatewaySessionLostException("session-1", "rollback verification failed");
-
         Assert.True(GatewayErrorClassifier.IsRecoverableSessionError(exception));
     }
 
@@ -30,28 +30,45 @@ public sealed class GatewayErrorClassifierTests
             new IOException("SignalR connection closed while streaming inference tokens.")));
     }
 
-    [Theory]
-    [InlineData("Session 'x' is not active.")]
-    [InlineData("SESSION 'X' IS NOT ACTIVE.")]
-    [InlineData("Session 'x' was not found.")]
-    [InlineData("session 'x' WAS NOT FOUND")]
-    public void IsRecoverableSessionError_InvalidOperationExceptionWithDomainPhrase_IsRecoverable(string message)
+    [Fact]
+    public void IsRecoverableSessionError_GatewayOperationSessionNotFound_IsRecoverable()
     {
-        Assert.True(GatewayErrorClassifier.IsRecoverableSessionError(new InvalidOperationException(message)));
+        var exception = new GatewayOperationException(
+            "session-1",
+            GatewayErrorCode.SessionNotFound,
+            "Any diagnostic text");
+        Assert.True(GatewayErrorClassifier.IsRecoverableSessionError(exception));
     }
 
-    [Fact]
-    public void IsRecoverableSessionError_InvalidOperationExceptionWithoutDomainPhrase_IsNotRecoverable()
+    [Theory]
+    [InlineData(GatewayErrorCode.Unknown)]
+    [InlineData(GatewayErrorCode.ModelNotReady)]
+    [InlineData(GatewayErrorCode.ModelNotLoaded)]
+    [InlineData(GatewayErrorCode.ContextOverflow)]
+    [InlineData(GatewayErrorCode.QueueFull)]
+    [InlineData(GatewayErrorCode.UnsupportedOperation)]
+    [InlineData(GatewayErrorCode.InvalidArgument)]
+    [InlineData(GatewayErrorCode.InferenceFailed)]
+    [InlineData(GatewayErrorCode.SessionMutationFailed)]
+    public void IsRecoverableSessionError_GatewayOperationOtherErrorCodes_IsNotRecoverable(GatewayErrorCode code)
     {
-        Assert.False(GatewayErrorClassifier.IsRecoverableSessionError(
-            new InvalidOperationException("Gateway returned an unspecified inference error.")));
+        var exception = new GatewayOperationException("session-1", code, "Session 'x' was not found.");
+        Assert.False(GatewayErrorClassifier.IsRecoverableSessionError(exception));
+    }
+
+    [Theory]
+    [InlineData("Session 'x' is not active.")]
+    [InlineData("Session 'x' was not found.")]
+    [InlineData("Gateway returned an unspecified inference error.")]
+    public void IsRecoverableSessionError_PlainInvalidOperationException_IsNotRecoverable(string message)
+    {
+        Assert.False(GatewayErrorClassifier.IsRecoverableSessionError(new InvalidOperationException(message)));
     }
 
     [Fact]
     public void IsRecoverableSessionError_ContextOverflow_IsNotRecoverable()
     {
         var exception = new ContextOverflowException("session-1", 4000, 200, 256, 4096);
-
         Assert.False(GatewayErrorClassifier.IsRecoverableSessionError(exception));
     }
 
@@ -78,6 +95,26 @@ public sealed class GatewayErrorClassifierTests
     public void IsTransientCapacityError_QueueFullException_IsTransient()
     {
         Assert.True(GatewayErrorClassifier.IsTransientCapacityError(new QueueFullException(64)));
+    }
+
+    [Fact]
+    public void IsTransientCapacityError_GatewayOperationQueueFull_IsTransient()
+    {
+        var exception = new GatewayOperationException(
+            "session-1",
+            GatewayErrorCode.QueueFull,
+            "Queue limit reached.");
+        Assert.True(GatewayErrorClassifier.IsTransientCapacityError(exception));
+    }
+
+    [Fact]
+    public void IsTransientCapacityError_GatewayOperationOtherCode_IsNotTransient()
+    {
+        var exception = new GatewayOperationException(
+            "session-1",
+            GatewayErrorCode.InferenceFailed,
+            "Gateway queue is at maximum capacity (64).");
+        Assert.False(GatewayErrorClassifier.IsTransientCapacityError(exception));
     }
 
     [Fact]
@@ -113,3 +150,4 @@ public sealed class GatewayErrorClassifierTests
         Assert.Throws<ArgumentNullException>(() => GatewayErrorClassifier.IsTransientCapacityError(null!));
     }
 }
+

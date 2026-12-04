@@ -3,25 +3,22 @@ namespace InstantAIGate.Client.Transport;
 using System;
 using System.IO;
 using InstantAIGate.Client.Context;
+using InstantAIGate.Core.Dtos.Session;
 using InstantAIGate.Core.Exceptions;
 using Microsoft.AspNetCore.SignalR;
 
 /// <summary>
 /// Single source of truth for classifying gateway failures that justify an automatic retry.
-/// WHY A DEDICATED COMPONENT: recovery decisions were previously inlined in ChatMapReduceClient,
-/// which made the heuristic invisible to other capability clients and impossible to test in
-/// isolation. Centralizing it keeps every client's retry policy identical and gives the upcoming
-/// structured error envelope (G2) exactly one place to replace the substring matching.
-/// WHY SUBSTRINGS REMAIN: the current wire contract reports domain failures as bare strings with
-/// no error code, so message inspection is the only available signal. This is a documented
-/// stopgap, not a design choice.
+/// WHY A DEDICATED COMPONENT: centralizing recovery policy keeps every capability client
+/// consistent and relies on deterministic <see cref="GatewayErrorCode"/> values carried by
+/// <see cref="GatewayOperationException"/> (ADR-0001 G2) instead of brittle substring heuristics.
 /// </summary>
 internal static class GatewayErrorClassifier
 {
     /// <summary>
-    /// Marker emitted by the gateway queue when it rejects a request at capacity.
-    /// WHY A MESSAGE MARKER: the hub wraps QueueFullException into a HubException for embedding
-    /// RPCs, erasing the exception type before it reaches the client (G2).
+    /// Marker emitted by the gateway queue when an embedding RPC wraps <see cref="QueueFullException"/>
+    /// into a <see cref="HubException"/> (embedding RPCs fault directly instead of pushing
+    /// <see cref="GatewayErrorEnvelope"/> via <c>ReceiveError</c>).
     /// </summary>
     private const string CapacityMarker = "maximum capacity";
 
@@ -32,18 +29,14 @@ internal static class GatewayErrorClassifier
     /// <param name="exception">The failure observed by a chat or pipeline turn.</param>
     /// <returns>
     /// <c>true</c> for session-loss conditions (integrity latch, transport-level session closure,
-    /// or the gateway's "session not active / not found" domain errors); <c>false</c> for
-    /// content-level failures (context overflow, payload rejection) and cancellations, which
-    /// must surface to the caller instead of triggering a silent retry.
+    /// or <see cref="GatewayOperationException"/> with <see cref="GatewayErrorCode.SessionNotFound"/>);
+    /// <c>false</c> for content-level failures, other operational error codes, and cancellations.
     /// </returns>
     internal static bool IsRecoverableSessionError(Exception exception)
     {
         ArgumentNullException.ThrowIfNull(exception);
-
         return exception is GatewaySessionLostException or IOException
-            || (exception is InvalidOperationException
-                && (exception.Message.Contains("not active", StringComparison.OrdinalIgnoreCase)
-                    || exception.Message.Contains("was not found", StringComparison.OrdinalIgnoreCase)));
+            || exception is GatewayOperationException { ErrorCode: GatewayErrorCode.SessionNotFound };
     }
 
     /// <summary>
@@ -63,7 +56,12 @@ internal static class GatewayErrorClassifier
             return true;
         }
 
-        return exception is HubException or InvalidOperationException
+        if (exception is GatewayOperationException { ErrorCode: GatewayErrorCode.QueueFull })
+        {
+            return true;
+        }
+
+        return exception is HubException
             && exception.Message.Contains(CapacityMarker, StringComparison.OrdinalIgnoreCase);
     }
 }

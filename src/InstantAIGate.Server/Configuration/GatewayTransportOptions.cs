@@ -7,7 +7,10 @@ using System;
 ///
 /// The effective receive size is always clamped between <see cref="DefaultReceiveMessageBytes"/>
 /// and <see cref="HardReceiveMessageCeilingBytes"/> to preserve the memory-guard property.
-/// An operator can raise the limit for multimodal payloads but can never disable the guard.
+/// Parallel invocations per client are clamped to
+/// [<see cref="MinParallelInvocationsPerClient"/>, <see cref="MaxParallelInvocationsPerClient"/>]
+/// so a client-initiated <c>CancelGeneration</c> RPC is never queued behind an active
+/// <c>SendPromptDelta</c> invocation (ADR-0001 G1).
 /// </summary>
 public sealed record GatewayTransportOptions
 {
@@ -24,10 +27,33 @@ public sealed record GatewayTransportOptions
     public const int HardReceiveMessageCeilingBytes = 16_777_216;
 
     /// <summary>
+    /// Default number of concurrent hub invocations permitted per SignalR client connection.
+    /// </summary>
+    public const int DefaultParallelInvocationsPerClient = 8;
+
+    /// <summary>
+    /// Minimum parallel invocations per client. Enforcing at least 2 guarantees that
+    /// <c>CancelGeneration</c> can execute concurrently while <c>SendPromptDelta</c> is in flight.
+    /// </summary>
+    public const int MinParallelInvocationsPerClient = 2;
+
+    /// <summary>
+    /// Hard upper bound on concurrent hub invocations per client to protect server thread-pool
+    /// and transport memory budgets from abusive fan-out.
+    /// </summary>
+    public const int MaxParallelInvocationsPerClient = 64;
+
+    /// <summary>
     /// Requested maximum inbound message size in bytes.
     /// Values at or below zero mean "use the default".
     /// </summary>
     public int MaximumReceiveMessageBytes { get; init; }
+
+    /// <summary>
+    /// Requested maximum number of concurrent hub method invocations per client connection.
+    /// Values at or below zero select <see cref="DefaultParallelInvocationsPerClient"/>.
+    /// </summary>
+    public int MaximumParallelInvocationsPerClient { get; init; } = DefaultParallelInvocationsPerClient;
 
     /// <summary>
     /// Propagates server-side exception details to the calling client.
@@ -50,7 +76,20 @@ public sealed record GatewayTransportOptions
         int requested = MaximumReceiveMessageBytes > 0
             ? MaximumReceiveMessageBytes
             : DefaultReceiveMessageBytes;
-
         return Math.Clamp(requested, DefaultReceiveMessageBytes, HardReceiveMessageCeilingBytes);
+    }
+
+    /// <summary>
+    /// Computes the effective maximum parallel hub invocations per client, clamped to
+    /// [<see cref="MinParallelInvocationsPerClient"/>, <see cref="MaxParallelInvocationsPerClient"/>].
+    /// Values at or below zero resolve to <see cref="DefaultParallelInvocationsPerClient"/>.
+    /// Pure function, safe to call repeatedly.
+    /// </summary>
+    public int GetEffectiveParallelInvocationsPerClient()
+    {
+        int requested = MaximumParallelInvocationsPerClient > 0
+            ? MaximumParallelInvocationsPerClient
+            : DefaultParallelInvocationsPerClient;
+        return Math.Clamp(requested, MinParallelInvocationsPerClient, MaxParallelInvocationsPerClient);
     }
 }

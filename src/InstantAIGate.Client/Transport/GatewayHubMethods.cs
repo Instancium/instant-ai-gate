@@ -15,8 +15,10 @@ internal static class GatewayHubMethods
     internal const string LeaveSession = nameof(IGatewayHub.LeaveSession);
     internal const string DestroySession = nameof(IGatewayHub.DestroySession);
     internal const string SendPromptDelta = nameof(IGatewayHub.SendPromptDelta);
+    internal const string CancelGeneration = nameof(IGatewayHub.CancelGeneration);
     internal const string RollbackSession = nameof(IGatewayHub.RollbackSession);
     internal const string ShiftSessionCache = nameof(IGatewayHub.ShiftSessionCache);
+    internal const string DecodeSessionMessages = nameof(IGatewayHub.DecodeSessionMessages);
     internal const string GetSessionTokenCount = nameof(IGatewayHub.GetSessionTokenCount);
     internal const string GetGatewayStatus = nameof(IGatewayHub.GetGatewayStatus);
     internal const string GetActiveModelDetailsAsync = nameof(IGatewayHub.GetActiveModelDetailsAsync);

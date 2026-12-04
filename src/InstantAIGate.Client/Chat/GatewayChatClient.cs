@@ -12,6 +12,7 @@ using InstantAIGate.Client.Context;
 using InstantAIGate.Client.Transport;
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Session;
+using InstantAIGate.Core.Exceptions;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
 
@@ -29,16 +30,18 @@ using Microsoft.Extensions.Logging;
 /// after a normal RPC return, bounded by <see cref="Configuration.GatewayOptions.StreamCompletionGracePeriod"/>.
 /// </para>
 /// <para>
-/// TURN SERIALIZATION (defect D2): every streaming turn holds the connection-scoped
-/// <see cref="ConnectionTurnGate"/> lease from subscription setup through session sealing, so
-/// exactly one ReceiveError subscriber is active per shared connection. Without it, an operational
-/// error raised for one session (bare-string payload with no session id — wire limitation G2)
-/// would complete another session's channel. Limitation: streaming turns on the same connection
-/// are serialized; independent connections remain fully parallel.
+/// MULTIPLEXING &amp; CANCELLATION (ADR-0001 G1/G2): operational errors arrive as session-addressed
+/// <see cref="GatewayErrorEnvelope"/> payloads, so distinct sessions safely multiplex a single
+/// <see cref="IGatewayConnection"/> in parallel without cross-faulting. Only turns within the same
+/// <see cref="GatewayChatClient"/> instance are serialized. When the caller cancels a streaming
+/// turn, a best-effort <c>CancelGeneration</c> RPC is dispatched on the connected hub so the
+/// server halts native decoding gracefully without destroying the session KV-cache.
 /// </para>
 /// </summary>
 public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
 {
+    private static readonly TimeSpan CancelNotificationTimeout = TimeSpan.FromSeconds(2);
+
     private readonly IGatewayConnection _connection;
     private readonly IChatContextStrategy _strategy;
     private readonly ILogger<GatewayChatClient> _logger;
@@ -115,7 +118,6 @@ public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
             SingleReader = true,
             SingleWriter = false
         });
-
         Task pump = PumpDetailedAsync(message, channel.Writer, cancellationToken);
         try
         {
@@ -188,11 +190,12 @@ public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
     }
 
     /// <summary>
-    /// Executes one streaming turn: acquires the connection-scoped turn gate (D2), subscribes the
-    /// terminal push callbacks, dispatches the prompt concurrently with consumption (D5), drains
-    /// deltas through the caller callback, and seals the session through the strategy.
+    /// Executes one streaming turn for this session: subscribes session-filtered push callbacks,
+    /// dispatches the prompt concurrently with consumption (D5), notifies the server via
+    /// <c>CancelGeneration</c> on local cancellation (G1), drains deltas through the caller
+    /// callback, and seals the session through the strategy.
     /// WHY A SINGLE CORE: the string stream and the detailed stream differ only in projection, so
-    /// one pump keeps termination, gating, and sealing semantics identical for both surfaces.
+    /// one pump keeps termination, cancellation, and sealing semantics identical for both surfaces.
     /// </summary>
     private async Task StreamCoreAsync(
         ChatMessage message,
@@ -207,169 +210,206 @@ public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            await _connection.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
+            var hub = await _connection.GetConnectedHubAsync(cancellationToken).ConfigureAwait(false);
+            _lastHub = hub;
 
-            // WHY HERE: the lease must span the whole turn (subscription setup through seal) so no
-            // second streaming turn on the same connection can subscribe to ReceiveError while
-            // this turn is in flight (D2).
-            IDisposable turnLease = await ConnectionTurnGateRegistry.GetOrCreate(_connection)
-                .AcquireAsync(cancellationToken).ConfigureAwait(false);
-            try
+            var scope = new ChatSessionScope(SessionId, _connection.Options.LlmRepoId, hub);
+            var channel = Channel.CreateUnbounded<SessionTokenDelta>(new UnboundedChannelOptions
             {
-                await _connection.EnsureReadyAsync(cancellationToken).ConfigureAwait(false);
-                var hub = await _connection.GetConnectedHubAsync(cancellationToken).ConfigureAwait(false);
-                _lastHub = hub;
+                SingleReader = true,
+                SingleWriter = false
+            });
+            var terminalMarker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-                var scope = new ChatSessionScope(SessionId, _connection.Options.LlmRepoId, hub);
-                var channel = Channel.CreateUnbounded<SessionTokenDelta>(new UnboundedChannelOptions
+            using var tokenSubscription = hub.On<SessionTokenDelta>(
+                GatewayHubMethods.ReceiveTokenDelta,
+                delta =>
                 {
-                    SingleReader = true,
-                    SingleWriter = false
+                    if (!string.Equals(delta.SessionId, SessionId, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    if (!string.IsNullOrEmpty(delta.Content) || delta.IsDone)
+                    {
+                        channel.Writer.TryWrite(delta);
+                    }
+
+                    if (delta.IsDone)
+                    {
+                        channel.Writer.TryComplete();
+                        terminalMarker.TrySetResult();
+                    }
                 });
 
-                var terminalMarker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-
-                using var tokenSubscription = hub.On<SessionTokenDelta>(
-                    GatewayHubMethods.ReceiveTokenDelta,
-                    delta =>
-                    {
-                        if (!string.Equals(delta.SessionId, SessionId, StringComparison.Ordinal))
-                        {
-                            return;
-                        }
-
-                        if (!string.IsNullOrEmpty(delta.Content) || delta.IsDone)
-                        {
-                            channel.Writer.TryWrite(delta);
-                        }
-
-                        if (delta.IsDone)
-                        {
-                            channel.Writer.TryComplete();
-                            terminalMarker.TrySetResult();
-                        }
-                    });
-
-                using var errorSubscription = hub.On<string>(
-                    GatewayHubMethods.ReceiveError,
-                    error =>
-                    {
-                        channel.Writer.TryComplete(new InvalidOperationException(
-                            string.IsNullOrWhiteSpace(error) ? "Gateway returned an unspecified inference error." : error));
-                        terminalMarker.TrySetResult();
-                    });
-
-                using var overflowSubscription = hub.On<ContextOverflowReport>(
-                    GatewayHubMethods.ReceiveContextOverflow,
-                    report =>
-                    {
-                        if (!string.Equals(report.SessionId, SessionId, StringComparison.Ordinal))
-                        {
-                            return;
-                        }
-
-                        channel.Writer.TryComplete(report.ToException());
-                        terminalMarker.TrySetResult();
-                    });
-
-                using var sessionClosedSubscription = hub.On<string>(
-                    GatewayHubMethods.ReceiveSessionClosed,
-                    sessionId =>
-                    {
-                        if (!string.Equals(sessionId, SessionId, StringComparison.Ordinal))
-                        {
-                            return;
-                        }
-
-                        channel.Writer.TryComplete(new IOException(
-                            $"Gateway closed session '{SessionId}' while inference was in flight. " +
-                            "The response may be incomplete."));
-                        terminalMarker.TrySetResult();
-                    });
-
-                Task OnClosed(Exception? error)
+            using var errorSubscription = hub.On<GatewayErrorEnvelope>(
+                GatewayHubMethods.ReceiveError,
+                envelope =>
                 {
-                    var ex = error ?? new IOException("SignalR connection closed while streaming inference tokens.");
-                    channel.Writer.TryComplete(ex);
+                    if (envelope is null)
+                    {
+                        return;
+                    }
+
+                    if (!string.IsNullOrEmpty(envelope.SessionId)
+                        && !string.Equals(envelope.SessionId, SessionId, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    channel.Writer.TryComplete(GatewayOperationException.FromEnvelope(envelope));
                     terminalMarker.TrySetResult();
-                    return Task.CompletedTask;
-                }
+                });
 
-                Task OnReconnected(string? _)
+            using var overflowSubscription = hub.On<ContextOverflowReport>(
+                GatewayHubMethods.ReceiveContextOverflow,
+                report =>
                 {
-                    channel.Writer.TryComplete(
-                        new IOException("SignalR connection reconnected mid-stream; in-flight inference was interrupted."));
+                    if (!string.Equals(report.SessionId, SessionId, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    channel.Writer.TryComplete(report.ToException());
                     terminalMarker.TrySetResult();
-                    return Task.CompletedTask;
+                });
+
+            using var sessionClosedSubscription = hub.On<string>(
+                GatewayHubMethods.ReceiveSessionClosed,
+                sessionId =>
+                {
+                    if (!string.Equals(sessionId, SessionId, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    channel.Writer.TryComplete(new IOException(
+                        $"Gateway closed session '{SessionId}' while inference was in flight. " +
+                        "The response may be incomplete."));
+                    terminalMarker.TrySetResult();
+                });
+
+            Task OnClosed(Exception? error)
+            {
+                var ex = error ?? new IOException("SignalR connection closed while streaming inference tokens.");
+                channel.Writer.TryComplete(ex);
+                terminalMarker.TrySetResult();
+                return Task.CompletedTask;
+            }
+
+            Task OnReconnected(string? _)
+            {
+                channel.Writer.TryComplete(
+                    new IOException("SignalR connection reconnected mid-stream; in-flight inference was interrupted."));
+                terminalMarker.TrySetResult();
+                return Task.CompletedTask;
+            }
+
+            hub.Closed += OnClosed;
+            hub.Reconnected += OnReconnected;
+
+            var turnObserver = _strategy as IChatTurnObserver;
+            turnObserver?.OnTurnStarting(message);
+            StringBuilder? turnText = turnObserver is null ? null : new StringBuilder();
+
+            await _strategy.PrepareTurnAsync(scope, cancellationToken).ConfigureAwait(false);
+
+            int cancelNotified = 0;
+            var cancelNotificationDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            void TriggerCancelNotification()
+            {
+                if (Interlocked.Exchange(ref cancelNotified, 1) == 0)
+                {
+                    _ = SendCancelNotificationAsync(hub, SessionId, cancelNotificationDone);
+                }
+            }
+
+            using var cancelRegistration = cancellationToken.Register(TriggerCancelNotification);
+
+            Task sendTask = InvokeSendPromptDeltaAsync(
+                hub,
+                SessionId,
+                message,
+                channel.Writer,
+                terminalMarker.Task,
+                _connection.Options.StreamCompletionGracePeriod,
+                cancellationToken);
+
+            try
+            {
+                await foreach (SessionTokenDelta delta in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    turnText?.Append(delta.Content);
+                    await onDelta(delta).ConfigureAwait(false);
                 }
 
-                hub.Closed += OnClosed;
-                hub.Reconnected += OnReconnected;
-
-                // WHY BEFORE PREPARE: content-retaining strategies (the token ledger) must know the
-                // turn message before the turn is sealed, because surgery distills the conversation
-                // and the Data Plane never returns turn text.
-                var turnObserver = _strategy as IChatTurnObserver;
-                turnObserver?.OnTurnStarting(message);
-                StringBuilder? turnText = turnObserver is null ? null : new StringBuilder();
-
-                await _strategy.PrepareTurnAsync(scope, cancellationToken).ConfigureAwait(false);
-
-                Task sendTask = InvokeSendPromptDeltaAsync(
-                    hub,
-                    SessionId,
-                    message,
-                    channel.Writer,
-                    terminalMarker.Task,
-                    _connection.Options.StreamCompletionGracePeriod,
-                    cancellationToken);
-                try
+                await sendTask.ConfigureAwait(false);
+                if (turnObserver is not null && turnText is not null)
                 {
-                    await foreach (SessionTokenDelta delta in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                    {
-                        turnText?.Append(delta.Content);
-                        await onDelta(delta).ConfigureAwait(false);
-                    }
-
-                    await sendTask.ConfigureAwait(false);
-
-                    // WHY ONLY ON SUCCESS: a failed turn produced no trustworthy response, so the
-                    // ledger must keep it unknown instead of pairing a partial text with the span.
-                    if (turnObserver is not null && turnText is not null)
-                    {
-                        turnObserver.OnTurnCompleted(turnText.ToString());
-                    }
-                }
-                finally
-                {
-                    hub.Closed -= OnClosed;
-                    hub.Reconnected -= OnReconnected;
-                    channel.Writer.TryComplete();
-                    try
-                    {
-                        await sendTask.ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                    }
-
-                    try
-                    {
-                        await _strategy.SealTurnAsync(scope, CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to seal session {SessionId} during cleanup.", SessionId);
-                    }
+                    turnObserver.OnTurnCompleted(turnText.ToString());
                 }
             }
             finally
             {
-                turnLease.Dispose();
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    TriggerCancelNotification();
+                    await cancelNotificationDone.Task.ConfigureAwait(false);
+                }
+
+                hub.Closed -= OnClosed;
+                hub.Reconnected -= OnReconnected;
+                channel.Writer.TryComplete();
+                try
+                {
+                    await sendTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    await _strategy.SealTurnAsync(scope, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to seal session {SessionId} during cleanup.", SessionId);
+                }
             }
         }
         finally
         {
             _turnLock.Release();
+        }
+    }
+
+    private static async Task SendCancelNotificationAsync(
+        HubConnection hub,
+        string sessionId,
+        TaskCompletionSource completed)
+    {
+        try
+        {
+            if (hub.State != HubConnectionState.Connected)
+            {
+                return;
+            }
+
+            using var timeoutCts = new CancellationTokenSource(CancelNotificationTimeout);
+            await hub.InvokeAsync(
+                GatewayHubMethods.CancelGeneration,
+                sessionId,
+                timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            completed.TrySetResult();
         }
     }
 
@@ -403,7 +443,6 @@ public sealed class GatewayChatClient : IChatClient, IChatDiagnosticsClient
                 sessionId,
                 message,
                 cancellationToken).ConfigureAwait(false);
-
             await WaitForTerminalMarkerAsync(terminalMarker, completionGrace, sessionId, cancellationToken)
                 .ConfigureAwait(false);
             writer.TryComplete();

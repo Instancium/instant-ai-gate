@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 public interface IGatewayHubClient
 {
     Task ReceiveTokenDelta(SessionTokenDelta delta);
-    Task ReceiveError(string message);
+    Task ReceiveError(GatewayErrorEnvelope error);
     Task ReceiveContextOverflow(ContextOverflowReport payload);
     Task ReceiveSessionClosed(string sessionId);
     Task ReceiveDownloadProgress(DownloadProgress progress);

@@ -1,8 +1,9 @@
-﻿namespace InstantAIGate.Cli.Core;
+namespace InstantAIGate.Cli.Core;
 
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Session;
 using InstantAIGate.Core.Dtos.Status;
+using InstantAIGate.Core.Exceptions;
 using InstantAIGate.SSR.Dtos;
 using Microsoft.AspNetCore.SignalR.Client;
 using System;
@@ -16,6 +17,8 @@ using System.Threading.Tasks;
 
 public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
 {
+    private static readonly TimeSpan CancelNotificationTimeout = TimeSpan.FromSeconds(2);
+
     private readonly HttpClient _httpClient;
     private readonly string _baseUrl;
     private readonly string _hubUrl;
@@ -101,9 +104,24 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
             }
         });
 
-        connection.On<string>("ReceiveError", error =>
+        connection.On<GatewayErrorEnvelope>("ReceiveError", envelope =>
         {
-            var exception = new InvalidOperationException($"Remote Gateway Error: {error}");
+            var exception = GatewayOperationException.FromEnvelope(envelope);
+            if (!string.IsNullOrWhiteSpace(envelope.SessionId))
+            {
+                if (_activeChannels.TryGetValue(envelope.SessionId, out var channel))
+                {
+                    channel.Writer.TryComplete(exception);
+                }
+
+                if (_activeCompletions.TryGetValue(envelope.SessionId, out var tcs))
+                {
+                    tcs.TrySetException(exception);
+                }
+
+                return;
+            }
+
             AbortAllActiveStreams(exception);
         });
 
@@ -220,6 +238,7 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
         {
             throw new InvalidOperationException("Cannot purge VRAM: not connected to Remote Gateway.");
         }
+
         return _hubConnection.InvokeAsync("PurgeIdleContextsAsync", repoId, ct);
     }
 
@@ -242,7 +261,7 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
             SingleWriter = true
         });
 
-        _ = Task.Run(() => ExecuteStreamingPipelineAsync(sessionId, repoId, deltaMessage, outputChannel.Writer, ct), ct);
+        _ = Task.Run(() => ExecuteStreamingPipelineAsync(sessionId, repoId, deltaMessage, outputChannel.Writer, ct), CancellationToken.None);
 
         await foreach (var token in outputChannel.Reader.ReadAllAsync(ct))
         {
@@ -275,6 +294,18 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
 
                 bool retryNeeded = false;
                 bool yieldedAny = false;
+                bool promptDispatched = false;
+                int cancelSent = 0;
+
+                Task NotifyCancelOnceAsync()
+                {
+                    if (Interlocked.Exchange(ref cancelSent, 1) == 0)
+                    {
+                        return TryCancelGenerationOnHubAsync(connection, sessionId);
+                    }
+
+                    return Task.CompletedTask;
+                }
 
                 try
                 {
@@ -285,6 +316,9 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
                     }
 
                     await connection.SendAsync("SendPromptDelta", sessionId, deltaMessage, ct);
+                    promptDispatched = true;
+
+                    using var cancelRegistration = ct.Register(() => _ = NotifyCancelOnceAsync());
 
                     await foreach (var token in internalChannel.Reader.ReadAllAsync(ct))
                     {
@@ -295,7 +329,16 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
                     await tcs.Task.WaitAsync(ct);
                     return;
                 }
-                catch (Exception ex) when (!yieldedAny && attempt < maxAttempts && (ex.Message.Contains("not active", StringComparison.OrdinalIgnoreCase) || ex.Message.Contains("was not found", StringComparison.OrdinalIgnoreCase)))
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    if (promptDispatched)
+                    {
+                        await NotifyCancelOnceAsync();
+                    }
+
+                    throw;
+                }
+                catch (GatewayOperationException ex) when (!yieldedAny && attempt < maxAttempts && ex.ErrorCode == GatewayErrorCode.SessionNotFound)
                 {
                     _joinedSessions.TryRemove(sessionId, out _);
                     retryNeeded = true;
@@ -320,6 +363,23 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
         finally
         {
             outputWriter.TryComplete(terminalException);
+        }
+    }
+
+    private static async Task TryCancelGenerationOnHubAsync(HubConnection connection, string sessionId)
+    {
+        if (connection.State != HubConnectionState.Connected)
+        {
+            return;
+        }
+
+        try
+        {
+            using var timeoutCts = new CancellationTokenSource(CancelNotificationTimeout);
+            await connection.InvokeAsync("CancelGeneration", sessionId, timeoutCts.Token);
+        }
+        catch
+        {
         }
     }
 
@@ -433,7 +493,6 @@ public sealed class RemoteGatewayClient : IGatewayClient, IAsyncDisposable
         await EnsureConnectedAsync(ct);
         return await _hubConnection!.InvokeAsync<EmbeddingResponse>("GenerateEmbeddingsAsync", repoId, request, ct);
     }
-
 
     public async Task<int> GetEmbeddingDimensionAsync(string repoId, CancellationToken ct = default)
     {

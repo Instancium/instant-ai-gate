@@ -1,4 +1,4 @@
-﻿namespace InstantAIGate.Core.Interfaces.Hub;
+namespace InstantAIGate.Core.Interfaces.Hub;
 
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Status;
@@ -7,7 +7,8 @@ using System.Threading.Tasks;
 
 /// <summary>
 /// Defines the server-side hub contract exposed to remote clients (Data Plane).
-/// Facilitates session lifecycle, chat streaming, embeddings, and model pool discovery.
+/// Facilitates session lifecycle, chat streaming, graceful cancellation, deterministic KV-cache
+/// prefill, embeddings, and model pool discovery.
 /// Requires 'GatewayUser' policy.
 /// </summary>
 public interface IGatewayHub
@@ -39,6 +40,15 @@ public interface IGatewayHub
     Task SendPromptDelta(string sessionId, ChatMessage deltaMessage);
 
     /// <summary>
+    /// Requests graceful cancellation of the currently active generation turn for the specified session.
+    /// WHY: allows a consumer "Stop" action to halt native decoding immediately without tearing down
+    /// the session slot or discarding its KV-cache (ADR-0001 G1). Safe to invoke concurrently with an
+    /// in-flight <see cref="SendPromptDelta"/> call on the same SignalR connection.
+    /// </summary>
+    /// <param name="sessionId">The unique identifier for the session whose active turn should stop.</param>
+    Task CancelGeneration(string sessionId);
+
+    /// <summary>
     /// Truncates the session KV-cache to a specific token boundary.
     /// </summary>
     /// <param name="sessionId">The unique identifier for the session.</param>
@@ -52,6 +62,17 @@ public interface IGatewayHub
     /// <param name="startPos">The starting token offset to remove.</param>
     /// <param name="count">The number of tokens to remove.</param>
     Task ShiftSessionCache(string sessionId, int startPos, int count);
+
+    /// <summary>
+    /// Performs pure KV-cache prefill for the supplied sequence of chat messages without sampling
+    /// or generating assistant tokens.
+    /// WHY: provides the atomic server primitive required by client-orchestrated rollback-and-re-decode
+    /// under FlashAttention / GPU offload profiles where physical KV shifting is unsupported
+    /// (ADR-0001 G3). The server performs no implicit rollback or history mutation.
+    /// </summary>
+    /// <param name="sessionId">The unique identifier for the session.</param>
+    /// <param name="messages">The ordered messages to format (without assistant generation prompt) and prefill.</param>
+    Task DecodeSessionMessages(string sessionId, IReadOnlyList<ChatMessage> messages);
 
     /// <summary>
     /// Retrieves the current token count (PastTokens) stored in the session's KV-cache.

@@ -30,6 +30,7 @@ public sealed class StubGatewayScript
 {
     private readonly ConcurrentDictionary<string, int> _tokenCounts = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<string> _joins = new();
+    private readonly ConcurrentQueue<string> _cancellations = new();
 
     /// <summary>Gets or sets the operational snapshot returned by readiness gating.</summary>
     public GatewayStatusDetails Status { get; set; } = new()
@@ -45,11 +46,27 @@ public sealed class StubGatewayScript
     /// </summary>
     public Func<StubGatewayHub, string, ChatMessage, Task>? PromptHandler { get; set; }
 
+    /// <summary>
+    /// Gets or sets the optional behavior executed when CancelGeneration arrives on the stub hub.
+    /// </summary>
+    public Func<StubGatewayHub, string, Task>? CancelHandler { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional behavior executed when DecodeSessionMessages arrives on the stub hub.
+    /// </summary>
+    public Func<StubGatewayHub, string, IReadOnlyList<ChatMessage>, Task>? DecodeHandler { get; set; }
+
     /// <summary>Gets the session identifiers joined so far, in invocation order.</summary>
     public IReadOnlyCollection<string> JoinedSessions => _joins;
 
+    /// <summary>Gets the session identifiers cancelled via CancelGeneration, in invocation order.</summary>
+    public IReadOnlyCollection<string> CancelledSessions => _cancellations;
+
     /// <summary>Records a session join.</summary>
     public void RecordJoin(string sessionId) => _joins.Enqueue(sessionId);
+
+    /// <summary>Records a CancelGeneration invocation.</summary>
+    public void RecordCancel(string sessionId) => _cancellations.Enqueue(sessionId);
 
     /// <summary>Reads the scripted cached token count for a session.</summary>
     public int GetTokenCount(string sessionId) =>
@@ -65,14 +82,9 @@ public sealed class StubGatewayScript
 /// WHY LONG POLLING: the SDK must be exercised through a genuine HubConnection (negotiate,
 /// message framing, callback dispatch). TestServer.CreateHandler routes that traffic in memory,
 /// which the LongPolling transport supports; WebSockets would require a separate socket client.
-/// WHY GENERIC HOST: WebHostBuilder and the TestServer(IWebHostBuilder) constructor are obsolete
-/// in .NET 10 (ASPDEPR004/ASPDEPR008). The generic host with UseTestServer is the supported path
-/// and keeps the fixture warning-free under the release warnings-as-errors gate. The host is
-/// built in the constructor and started lazily on first client creation so the fixture stays
-/// synchronous to construct while all I/O remains asynchronous.
-/// WHY SHARED CONNECTIONS: connection-scoped behavior (the D2 turn gate) can only be exercised
-/// when several chat clients multiplex one transport, so the fixture exposes connection creation
-/// separately from client creation.
+/// WHY PARALLEL INVOCATIONS = 8: mirrors the production server's SignalR transport setting
+/// (ADR-0001 G1/G2) so concurrent streaming sessions and in-flight CancelGeneration RPCs execute
+/// in parallel on one connection instead of queuing behind each other.
 /// </summary>
 public sealed class StreamingGatewayFixture : IAsyncDisposable
 {
@@ -95,7 +107,10 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
                 {
                     services.AddSingleton(Script);
                     services.AddRouting();
-                    services.AddSignalR();
+                    services.AddSignalR(options =>
+                    {
+                        options.MaximumParallelInvocationsPerClient = 8;
+                    });
                 });
                 webHost.Configure(app =>
                 {
@@ -126,14 +141,13 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
 
     /// <summary>
     /// Creates a started, in-memory gateway connection that can be multiplexed by several chat
-    /// clients, enabling connection-scoped semantics (turn gating, reconnect identity) in tests.
+    /// clients, enabling concurrent multi-session streaming and cancellation tests.
     /// </summary>
     /// <param name="cancellationToken">A token to cancel host and connection startup.</param>
     /// <returns>A connected <see cref="IGatewayConnection"/> owned by the fixture.</returns>
     public async Task<IGatewayConnection> CreateSharedConnectionAsync(CancellationToken cancellationToken = default)
     {
         TestServer server = await GetStartedServerAsync(cancellationToken).ConfigureAwait(false);
-
         var options = new GatewayOptions
         {
             BaseUrl = "http://localhost",
@@ -141,7 +155,6 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
             ApiKey = "stub-api-key",
             ClientId = "stream-test"
         };
-
         HubConnection connection = new HubConnectionBuilder()
             .WithUrl(new Uri(server.BaseAddress, "/hub/gateway"), httpOptions =>
             {
@@ -149,7 +162,6 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
                 httpOptions.Transports = HttpTransportType.LongPolling;
             })
             .Build();
-
         await connection.StartAsync(cancellationToken).ConfigureAwait(false);
         _connections.Add(connection);
         return new StubGatewayConnection(connection, options);
@@ -177,6 +189,19 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
         }
 
         _connections.Clear();
+
+        if (_startTask is not null)
+        {
+            try
+            {
+                using var stopCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await _host.StopAsync(stopCts.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+
         _host.Dispose();
     }
 
@@ -217,7 +242,6 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
             var status = await _hub.InvokeAsync<GatewayStatusDetails>(
                 GatewayHubMethods.GetGatewayStatus,
                 cancellationToken).ConfigureAwait(false);
-
             if (status.Status != GatewayOperationalStatus.Ready)
             {
                 throw new InvalidOperationException(
@@ -228,3 +252,4 @@ public sealed class StreamingGatewayFixture : IAsyncDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }
+

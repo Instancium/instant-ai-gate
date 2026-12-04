@@ -99,6 +99,39 @@ public sealed class GatewayTransportOptionsTests
     }
 
     [Fact]
+    public void GetEffectiveParallelInvocationsPerClient_DefaultOptions_ReturnsDefault()
+    {
+        var options = new GatewayTransportOptions();
+        Assert.Equal(
+            GatewayTransportOptions.DefaultParallelInvocationsPerClient,
+            options.GetEffectiveParallelInvocationsPerClient());
+    }
+
+    [Theory]
+    [InlineData(-100, GatewayTransportOptions.DefaultParallelInvocationsPerClient)]
+    [InlineData(0, GatewayTransportOptions.DefaultParallelInvocationsPerClient)]
+    [InlineData(1, GatewayTransportOptions.MinParallelInvocationsPerClient)]
+    [InlineData(2, 2)]
+    [InlineData(8, 8)]
+    [InlineData(32, 32)]
+    [InlineData(64, 64)]
+    [InlineData(65, GatewayTransportOptions.MaxParallelInvocationsPerClient)]
+    [InlineData(int.MaxValue, GatewayTransportOptions.MaxParallelInvocationsPerClient)]
+    public void GetEffectiveParallelInvocationsPerClient_BoundaryValues_ClampedCorrectly(int input, int expected)
+    {
+        var options = new GatewayTransportOptions { MaximumParallelInvocationsPerClient = input };
+        Assert.Equal(expected, options.GetEffectiveParallelInvocationsPerClient());
+    }
+
+    [Fact]
+    public void ParallelInvocationsConstants_EnforceCancelHeadroomAndUpperBound()
+    {
+        Assert.Equal(2, GatewayTransportOptions.MinParallelInvocationsPerClient);
+        Assert.Equal(8, GatewayTransportOptions.DefaultParallelInvocationsPerClient);
+        Assert.Equal(64, GatewayTransportOptions.MaxParallelInvocationsPerClient);
+    }
+
+    [Fact]
     public void Constants_DefaultIsBelowCeiling()
     {
         Assert.True(

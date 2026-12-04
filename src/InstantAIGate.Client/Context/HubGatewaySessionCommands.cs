@@ -1,9 +1,11 @@
 namespace InstantAIGate.Client.Context;
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using InstantAIGate.Client.Transport;
+using InstantAIGate.Core.Dtos.Inference;
 using Microsoft.AspNetCore.SignalR.Client;
 
 /// <summary>
@@ -11,7 +13,7 @@ using Microsoft.AspNetCore.SignalR.Client;
 /// WHY: wire method names stay centralized in <see cref="GatewayHubMethods"/> and invocation
 /// semantics are preserved exactly, including the server convention of reporting Join/Rollback
 /// failures via the ReceiveError callback rather than faulting the invocation. Integrity
-/// verification therefore remains with the calling strategy, not this adapter.
+/// verification therefore remains with the calling strategy or surgery orchestrator, not this adapter.
 /// </summary>
 internal sealed class HubGatewaySessionCommands : IGatewaySessionCommands
 {
@@ -63,6 +65,15 @@ internal sealed class HubGatewaySessionCommands : IGatewaySessionCommands
         _hub.InvokeAsync(GatewayHubMethods.ShiftSessionCache, sessionId, startPos, count, cancellationToken);
 
     /// <inheritdoc />
-    public Task<int> GetTokenCountAsync(string sessionId, CancellationToken cancellationToken = default) =>
+    public Task DecodeMessagesAsync(
+        string sessionId,
+        IReadOnlyList<ChatMessage> messages,
+        CancellationToken cancellationToken = default) =>
+        _hub.InvokeAsync(GatewayHubMethods.DecodeSessionMessages, sessionId, messages, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<int> GetTokenCountAsync(
+        string sessionId,
+        CancellationToken cancellationToken = default) =>
         _hub.InvokeAsync<int>(GatewayHubMethods.GetSessionTokenCount, sessionId, cancellationToken);
 }

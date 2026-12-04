@@ -4,15 +4,14 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using InstantAIGate.Client.Chat;
 using InstantAIGate.Client.Context;
 using InstantAIGate.Core.Dtos.Inference;
 
 /// <summary>
-/// Seam-based unit tests for context surgery (TZ C1, wave 1 scope per ADR-0001): verified physical
-/// trimming on CPU profiles, ledger rebaselining so repeated trims stay addressable, loud refusal
-/// under FlashAttention/GPU offload, verified destruction, and compaction over the existing
-/// Map-Reduce pipeline with prefix re-warm.
+/// Seam-based unit tests for context surgery (ADR-0001 Wave 1 + Wave 2 G3):
+/// verified physical trimming on CPU profiles, client-orchestrated RollbackRedecode on
+/// FlashAttention / GPU-offload profiles with repeated-trim ledger rebaselining and mid-redecode
+/// recovery, verified destruction, and compaction over the Map-Reduce pipeline.
 /// </summary>
 public sealed class GatewayChatContextSurgeryTests
 {
@@ -27,7 +26,6 @@ public sealed class GatewayChatContextSurgeryTests
         var ledger = new TokenLedgerChatContextStrategy(_ => commands);
         var observer = (IChatTurnObserver)ledger;
         var scope = new TestChatSessionScope(SessionId);
-
         for (int i = 0; i < turnEnds.Length; i++)
         {
             commands.TokenCount = turnEnds[i];
@@ -90,31 +88,139 @@ public sealed class GatewayChatContextSurgeryTests
     }
 
     [Fact]
-    public async Task TrimAsync_FlashAttentionProfile_ThrowsNotSupportedWithoutMutating()
+    public async Task TrimAsync_FlashAttentionProfile_ExecutesClientRollbackRedecodeAndRebaselinesLedger()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (ledger, commands) = await SeedAsync([40, 70, 100], true, ct);
+        var (ledger, commands) = await SeedAsync([40, 70, 100, 130], true, ct);
+        commands.TokensPerDecode = 25;
         var telemetry = new FakeSurgeryTelemetry();
         telemetry.Details = telemetry.Details with { FlashAttention = true };
         var surgery = new GatewayChatContextSurgery(
             new FakeChatClient(), ledger, new FakeSurgeryConnection(), telemetry, null, null, _ => commands);
 
-        await Assert.ThrowsAsync<NotSupportedException>(() => surgery.TrimAsync(1, ct));
+        ContextSurgeryResult result = await surgery.TrimAsync(1, ct);
+
+        Assert.Equal(130, result.TokensBefore);
+        Assert.Equal(65, result.TokensAfter);
+        Assert.Equal(2, result.TurnsRemoved);
+        Assert.Equal(ContextSurgeryMechanism.RollbackRedecode, result.Mechanism);
         Assert.DoesNotContain(commands.Calls, c => c.StartsWith("Shift:", StringComparison.Ordinal));
-        Assert.Equal(100, ledger.PastTokens);
+        Assert.Single(commands.Calls, c => c.Equals($"Rollback:{SessionId}:40", StringComparison.Ordinal));
+        var decodedTurn = Assert.Single(commands.DecodedBatches);
+        Assert.Equal(2, decodedTurn.Count);
+        Assert.Equal("user", decodedTurn[0].Role);
+        Assert.Equal("message-3", decodedTurn[0].Content);
+        Assert.Equal("assistant", decodedTurn[1].Role);
+        Assert.Equal("response-3", decodedTurn[1].Content);
+        Assert.Equal(40, ledger.PrefixEndPos);
+        Assert.Equal(65, ledger.PastTokens);
+        Assert.Single(ledger.TurnSpans);
+        Assert.Equal(new SessionTurnTokenSpan(0, 40, 65), ledger.TurnSpans[0]);
     }
 
     [Fact]
-    public async Task TrimAsync_GpuOffloadProfile_ThrowsNotSupported()
+    public async Task TrimAsync_GpuOffloadProfile_RepeatedTrimUsesRebasedLedger()
     {
         var ct = TestContext.Current.CancellationToken;
-        var (ledger, commands) = await SeedAsync([40, 70, 100], true, ct);
+        var (ledger, commands) = await SeedAsync([40, 70, 100, 130], true, ct);
+        commands.TokensPerDecode = 25;
         var telemetry = new FakeSurgeryTelemetry();
         telemetry.Details = telemetry.Details with { GpuLayers = 99 };
         var surgery = new GatewayChatContextSurgery(
             new FakeChatClient(), ledger, new FakeSurgeryConnection(), telemetry, null, null, _ => commands);
 
-        await Assert.ThrowsAsync<NotSupportedException>(() => surgery.TrimAsync(1, ct));
+        ContextSurgeryResult first = await surgery.TrimAsync(2, ct);
+        Assert.Equal(ContextSurgeryMechanism.RollbackRedecode, first.Mechanism);
+        Assert.Equal(90, first.TokensAfter);
+        Assert.Equal(1, first.TurnsRemoved);
+        Assert.Equal(2, ledger.TurnSpans.Count);
+        Assert.Equal(new SessionTurnTokenSpan(0, 40, 65), ledger.TurnSpans[0]);
+        Assert.Equal(new SessionTurnTokenSpan(1, 65, 90), ledger.TurnSpans[1]);
+
+        ContextSurgeryResult second = await surgery.TrimAsync(1, ct);
+        Assert.Equal(ContextSurgeryMechanism.RollbackRedecode, second.Mechanism);
+        Assert.Equal(90, second.TokensBefore);
+        Assert.Equal(65, second.TokensAfter);
+        Assert.Equal(1, second.TurnsRemoved);
+        Assert.Equal(2, commands.Calls.Count(c => c.StartsWith($"Rollback:{SessionId}:40", StringComparison.Ordinal)));
+        Assert.Equal(3, commands.DecodedBatches.Count);
+        Assert.Equal("message-3", commands.DecodedBatches[2][0].Content);
+        Assert.Equal("response-3", commands.DecodedBatches[2][1].Content);
+        Assert.Equal(65, ledger.PastTokens);
+        Assert.Single(ledger.TurnSpans);
+        Assert.Equal(new SessionTurnTokenSpan(0, 40, 65), ledger.TurnSpans[0]);
+    }
+
+    [Fact]
+    public async Task TrimAsync_FlashAttentionIncompleteTranscript_ThrowsWithoutTouchingServer()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (ledger, commands) = await SeedAsync([40, 70, 100], false, ct);
+        var telemetry = new FakeSurgeryTelemetry();
+        telemetry.Details = telemetry.Details with { FlashAttention = true };
+        var surgery = new GatewayChatContextSurgery(
+            new FakeChatClient(), ledger, new FakeSurgeryConnection(), telemetry, null, null, _ => commands);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => surgery.TrimAsync(1, ct));
+
+        Assert.DoesNotContain(commands.Calls, c => c.StartsWith("Rollback:", StringComparison.Ordinal));
+        Assert.DoesNotContain(commands.Calls, c => c.StartsWith("Decode:", StringComparison.Ordinal));
+        Assert.Equal(100, ledger.PastTokens);
+    }
+
+    [Fact]
+    public async Task TrimAsync_RollbackRedecodeFailsMidway_SynchronizesLedgerToLastConfirmedCursor()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (ledger, commands) = await SeedAsync([40, 70, 100, 130], true, ct);
+        commands.TokensPerDecode = 25;
+        commands.DecodeErrorFactory = callIndex =>
+            callIndex == 2 ? new InvalidOperationException("mid-redecode failure") : null;
+        var telemetry = new FakeSurgeryTelemetry();
+        telemetry.Details = telemetry.Details with { FlashAttention = true };
+        var surgery = new GatewayChatContextSurgery(
+            new FakeChatClient(), ledger, new FakeSurgeryConnection(), telemetry, null, null, _ => commands);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => surgery.TrimAsync(2, ct));
+
+        Assert.Contains("mid-redecode failure", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(40, ledger.PrefixEndPos);
+        Assert.Equal(65, ledger.PastTokens);
+        Assert.Empty(ledger.TurnSpans);
+    }
+
+    [Fact]
+    public async Task TrimAsync_RollbackRedecodeRollbackMismatch_ThrowsSessionLostWithoutDecoding()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (ledger, commands) = await SeedAsync([40, 70, 100], true, ct);
+        commands.TruncateOnRollback = false;
+        var telemetry = new FakeSurgeryTelemetry();
+        telemetry.Details = telemetry.Details with { FlashAttention = true };
+        var surgery = new GatewayChatContextSurgery(
+            new FakeChatClient(), ledger, new FakeSurgeryConnection(), telemetry, null, null, _ => commands);
+
+        await Assert.ThrowsAsync<GatewaySessionLostException>(() => surgery.TrimAsync(1, ct));
+
+        Assert.Empty(commands.DecodedBatches);
+    }
+
+    [Fact]
+    public async Task TrimAsync_RollbackRedecodeNoTokenGrowth_ThrowsSessionLostAndInvalidatesToCursor()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var (ledger, commands) = await SeedAsync([40, 70, 100], true, ct);
+        commands.AdvanceOnDecode = false;
+        var telemetry = new FakeSurgeryTelemetry();
+        telemetry.Details = telemetry.Details with { GpuLayers = 99 };
+        var surgery = new GatewayChatContextSurgery(
+            new FakeChatClient(), ledger, new FakeSurgeryConnection(), telemetry, null, null, _ => commands);
+
+        await Assert.ThrowsAsync<GatewaySessionLostException>(() => surgery.TrimAsync(1, ct));
+
+        Assert.Equal(40, ledger.PrefixEndPos);
+        Assert.Equal(40, ledger.PastTokens);
+        Assert.Empty(ledger.TurnSpans);
     }
 
     [Fact]
