@@ -98,6 +98,23 @@ public sealed class SessionReleaseSafetyTests : IDisposable
         Assert.True(_sessionManager.TryGetSessionRepoId("session-active", out _));
     }
 
+    [Fact]
+    public async Task IdleCleanup_DoesNotEvictActivelyGeneratingSession()
+    {
+        var request = new SessionStartRequest("session-generating", "test-repo");
+        await _sessionManager.CreateSessionAsync(request);
+
+        using var executionGate = await _sessionManager.AcquireSessionExecutionGateAsync("session-generating");
+
+        // Advance past idleTimeout while the execution gate is still held (e.g., long prefill/generation).
+        _timeProvider.Advance(TimeSpan.FromMinutes(15));
+
+        // Must skip active sessions immediately instead of removing from _sessions and blocking on ExecutionGate.
+        await _sessionManager.CleanupIdleSessionsAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.True(_sessionManager.TryGetSessionRepoId("session-generating", out _));
+    }
+
     public void Dispose()
     {
         _sessionManager.Dispose();

@@ -77,4 +77,55 @@ public class LlamaInferenceProtectionTests
             await sessionManager.ReleaseSessionAsync(sessionId);
         }
     }
+
+    [Fact]
+    public async Task StreamDeltaEventsAsync_WhenGenerationHitsTokenLimitBeforeEog_ReportsLengthFinishReason()
+    {
+        var sessionManager = _fixture.Services.GetRequiredService<ISessionInferenceManager>();
+        var inferenceEngine = _fixture.Services.GetRequiredService<IInferenceEngine>();
+        var detailedEngine = Assert.IsAssignableFrom<IDetailedInferenceEngine>(inferenceEngine);
+
+        await _fixture.EnsurePrimaryModelLoadedAsync();
+        string repoId = TestConfig.Model.RepoId;
+        string sessionId = $"length-reason-test-{Guid.NewGuid():N}";
+
+        await sessionManager.CreateSessionAsync(new SessionStartRequest(sessionId, repoId));
+        try
+        {
+            var prompt = new ChatMessage(
+                "user",
+                "Write a numbered list from 1 to 200 where each item is a complete sentence explaining software testing.");
+            var tightSettings = new InferenceSettings
+            {
+                MaxTokens = 16,
+                Temperature = 0.1f,
+                Seed = 42
+            };
+
+            SessionTokenDelta? terminalDelta = null;
+            int contentChunks = 0;
+
+            await foreach (var delta in detailedEngine.StreamDeltaEventsAsync(sessionId, prompt, tightSettings))
+            {
+                if (!string.IsNullOrEmpty(delta.Content))
+                {
+                    contentChunks++;
+                }
+
+                if (delta.IsDone)
+                {
+                    terminalDelta = delta;
+                }
+            }
+
+            Assert.True(contentChunks > 0, "Model must produce content before reaching the token limit.");
+            Assert.NotNull(terminalDelta);
+            Assert.Equal("length", terminalDelta!.FinishReason);
+        }
+        finally
+        {
+            await sessionManager.ReleaseSessionAsync(sessionId);
+        }
+    }
+
 }

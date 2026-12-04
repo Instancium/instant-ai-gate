@@ -858,13 +858,37 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
         try
         {
-            await foreach (var token in _inferenceEngine.StreamDeltaGenerationAsync(
-                sessionId, deltaMessage, overrideSettings: null, Context.ConnectionAborted))
+            if (_inferenceEngine is IDetailedInferenceEngine detailedEngine)
             {
-                await Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, token));
-            }
+                bool terminalEmitted = false;
+                await foreach (var delta in detailedEngine.StreamDeltaEventsAsync(
+                    sessionId, deltaMessage, overrideSettings: null, Context.ConnectionAborted))
+                {
+                    if (delta.IsDone)
+                    {
+                        terminalEmitted = true;
+                    }
 
-            await Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, string.Empty, IsDone: true, FinishReason: "stop"));
+                    await Clients.Caller.ReceiveTokenDelta(delta);
+                }
+
+                if (!terminalEmitted)
+                {
+                    await Clients.Caller.ReceiveTokenDelta(
+                        new SessionTokenDelta(sessionId, string.Empty, IsDone: true, FinishReason: "stop"));
+                }
+            }
+            else
+            {
+                await foreach (var token in _inferenceEngine.StreamDeltaGenerationAsync(
+                    sessionId, deltaMessage, overrideSettings: null, Context.ConnectionAborted))
+                {
+                    await Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, token));
+                }
+
+                await Clients.Caller.ReceiveTokenDelta(
+                    new SessionTokenDelta(sessionId, string.Empty, IsDone: true, FinishReason: "stop"));
+            }
         }
         catch (ContextOverflowException ex)
         {

@@ -581,7 +581,26 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         var now = _timeProvider.GetUtcNow();
         foreach (var kvp in _sessions)
         {
-            if (now - kvp.Value.LastAccessed > _idleTimeout)
+            var session = kvp.Value;
+            bool shouldEvict;
+            try
+            {
+                lock (session.LockObj)
+                {
+                    if (session.ExecutionGate.CurrentCount == 0)
+                    {
+                        continue;
+                    }
+
+                    shouldEvict = now - session.LastAccessed > _idleTimeout;
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                continue;
+            }
+
+            if (shouldEvict)
             {
                 _logger.LogInformation("Evicting expired idle session {SessionId}", kvp.Key);
                 await ReleaseSessionAsync(kvp.Key, destroySlot: false);

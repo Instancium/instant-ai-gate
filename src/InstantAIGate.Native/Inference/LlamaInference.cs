@@ -2,6 +2,7 @@
 
 using InstantAIGate.Core.Dtos.Config;
 using InstantAIGate.Core.Dtos.Inference;
+using InstantAIGate.Core.Dtos.Session;
 using InstantAIGate.Core.Exceptions;
 using InstantAIGate.Core.Interfaces.Inference;
 using InstantAIGate.Core.Interfaces.Infrastructure;
@@ -19,7 +20,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-public class LlamaInference : IInferenceEngine, IDisposable
+public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDisposable
 {
     private readonly IModelManager _modelManager;
     private readonly ILogger<LlamaInference> _logger;
@@ -253,6 +254,21 @@ public class LlamaInference : IInferenceEngine, IDisposable
     }
 
     public async IAsyncEnumerable<string> StreamDeltaGenerationAsync(
+    string sessionId,
+    ChatMessage deltaMessage,
+    InferenceSettings? overrideSettings = null,
+    [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await foreach (var delta in StreamDeltaEventsAsync(sessionId, deltaMessage, overrideSettings, ct))
+        {
+            if (!string.IsNullOrEmpty(delta.Content))
+            {
+                yield return delta.Content;
+            }
+        }
+    }
+
+    public async IAsyncEnumerable<SessionTokenDelta> StreamDeltaEventsAsync(
         string sessionId,
         ChatMessage deltaMessage,
         InferenceSettings? overrideSettings = null,
@@ -471,6 +487,7 @@ public class LlamaInference : IInferenceEngine, IDisposable
             // instead of burning the whole context headroom.
             var repetitionGuard = new RepetitionGuard();
             bool loopDetected = false;
+            bool hitEog = false;
 
             var evalStopwatch = System.Diagnostics.Stopwatch.StartNew();
             var singleTokenBatch = LlamaNative.llama_batch_init(1, 0, 1);
@@ -484,7 +501,10 @@ public class LlamaInference : IInferenceEngine, IDisposable
                     LlamaNative.llama_sampler_accept(samplerChain, newTokenId);
 
                     if (LlamaNative.llama_vocab_is_eog(vocab, newTokenId))
+                    {
+                        hitEog = true;
                         break;
+                    }
 
                     generatedTokens.Add(newTokenId);
                     generatedCount++;
@@ -517,7 +537,7 @@ public class LlamaInference : IInferenceEngine, IDisposable
 
                     while (pendingChunks.TryDequeue(out var readyChunk))
                     {
-                        yield return readyChunk;
+                        yield return new SessionTokenDelta(sessionId, readyChunk);
                     }
 
                     unsafe
@@ -573,12 +593,12 @@ public class LlamaInference : IInferenceEngine, IDisposable
             utf8Decoder.Flush(chunk => pendingChunks.Enqueue(chunk));
             while (pendingChunks.TryDequeue(out var finalChunk))
             {
-                yield return finalChunk;
+                yield return new SessionTokenDelta(sessionId, finalChunk);
             }
 
             if (loopDetected)
             {
-                yield return "\n[generation stopped: repetitive loop detected]";
+                yield return new SessionTokenDelta(sessionId, "\n[generation stopped: repetitive loop detected]");
             }
 
             if (utf8Decoder.PendingByteCount > 0)
@@ -588,11 +608,19 @@ public class LlamaInference : IInferenceEngine, IDisposable
                     utf8Decoder.PendingByteCount, sessionId);
             }
 
-            if (generatedCount >= maxTokensToGenerate && maxTokensToGenerate < headroom)
+            string finishReason = loopDetected
+                ? "repetition_loop"
+                : (!hitEog && generatedCount >= maxTokensToGenerate ? "length" : "stop");
+
+            if (string.Equals(finishReason, "length", StringComparison.Ordinal))
             {
-                _logger.LogInformation(
-                    "Generation for session '{SessionId}' hit MaxTokens={Limit} (finish_reason=length).",
-                    sessionId, maxTokensToGenerate);
+                string limitSource = overrideSettings?.MaxTokens is > 0 && overrideSettings.MaxTokens < headroom
+                    ? $"MaxTokens={maxTokensToGenerate}"
+                    : $"ContextSize={maxContextLimit} (headroom={headroom})";
+                _logger.LogWarning(
+                    "Generation for session '{SessionId}' was truncated by {LimitSource} after {GeneratedCount} tokens " +
+                    "(currentPos={CurrentPos}/{ContextSize}, finish_reason=length).",
+                    sessionId, limitSource, generatedCount, currentPos, maxContextLimit);
             }
 
             _sessionManager.UpdatePastTokensCount(sessionId, currentPos);
@@ -600,6 +628,8 @@ public class LlamaInference : IInferenceEngine, IDisposable
             {
                 _sessionManager.AppendSessionTokens(sessionId, generatedTokens.ToArray());
             }
+
+            yield return new SessionTokenDelta(sessionId, string.Empty, IsDone: true, FinishReason: finishReason);
         }
         finally
         {

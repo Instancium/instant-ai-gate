@@ -19,6 +19,8 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
+using System.Globalization;
+using InstantAIGate.Server.Configuration;
 
 public class GatewayTestFixture : WebApplicationFactory<Program>, IAsyncLifetime
 {
@@ -33,18 +35,26 @@ public class GatewayTestFixture : WebApplicationFactory<Program>, IAsyncLifetime
         builder.ConfigureAppConfiguration((context, config) =>
         {
             config.AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                { "InstantAIGate:AdminApiKey", ServerOptions.AdminApiKey },
-                { "InstantAIGate:TenantApiKey", ServerOptions.TenantApiKey },
-                { "InstantAIGate:StartupModel:Enabled", "true" },
-                { "InstantAIGate:StartupModel:RepoId", ModelOptions.RepoId },
-                { "InstantAIGate:StartupModel:RepoId:0", ModelOptions.RepoId },
-                { "InstantAIGate:StartupModel:Profile", "Default" }
-            });
+        {
+            { "InstantAIGate:AdminApiKey", ServerOptions.AdminApiKey },
+            { "InstantAIGate:TenantApiKey", ServerOptions.TenantApiKey },
+            { "InstantAIGate:StartupModel:Enabled", "true" },
+            { "InstantAIGate:StartupModel:RepoId", ModelOptions.RepoId },
+            { "InstantAIGate:StartupModel:RepoId:0", ModelOptions.RepoId },
+            { "InstantAIGate:StartupModel:Profile", "Default" },
+            // Isolate test host hardware profile from production Server/appsettings.json
+            // so increasing production ContextSize cannot exhaust VRAM during test runs.
+            { "InstantAIGate:HardwareProfiles:Default:ContextSize", ModelOptions.ModelLoad.ContextSize.ToString(CultureInfo.InvariantCulture) },
+            { "InstantAIGate:HardwareProfiles:Default:BatchSize", ModelOptions.ModelLoad.BatchSize.ToString(CultureInfo.InvariantCulture) },
+            { "InstantAIGate:HardwareProfiles:Default:GpuLayerCount", ModelOptions.ModelLoad.GpuLayerCount.ToString(CultureInfo.InvariantCulture) },
+            { "InstantAIGate:HardwareProfiles:Default:Threads", ModelOptions.ModelLoad.Threads.ToString(CultureInfo.InvariantCulture) }
+        });
         });
 
         builder.ConfigureServices(services =>
         {
+            // Prevent production StartupModel:Models entries from loading extra models into VRAM.
+            services.PostConfigure<StartupModelSettings>(settings => settings.Models.Clear());
             services.AddSingleton<IModelDownloader, TestModelDownloaderStub>();
             services.Configure<HubOptions>(options => options.EnableDetailedErrors = true);
         });

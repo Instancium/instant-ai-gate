@@ -120,13 +120,16 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
         PipelineSession session,
         ChatMapReduceRequest request,
         List<string> summaries,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int previousLength = int.MaxValue)
     {
         string joined = string.Join("\n- ", summaries);
-        if (joined.Length <= request.MaxAggregatedChars || summaries.Count <= request.ReduceGroupSize)
+        if (joined.Length <= request.MaxAggregatedChars
+            || (summaries.Count <= 1 && joined.Length >= previousLength))
         {
             return joined;
         }
+
         int groupCount = (summaries.Count + request.ReduceGroupSize - 1) / request.ReduceGroupSize;
         var reduced = new List<string>(groupCount);
         for (int i = 0; i < summaries.Count; i += request.ReduceGroupSize)
@@ -136,16 +139,20 @@ public sealed class ChatMapReduceClient : IChatMapReduceClient
             request.Progress?.Report(new MapReduceProgress(
                 MapReducePhase.Reduce, groupIndex, groupCount,
                 $"Compressing summary group {groupIndex}/{groupCount}..."));
+
             int take = Math.Min(request.ReduceGroupSize, summaries.Count - i);
             string groupText = string.Join("\n- ", summaries.GetRange(i, take));
             ChatMessage prompt = request.ReducePromptFactory is { } factory
                 ? factory(groupText)
                 : new ChatMessage("user", BuildDefaultReducePrompt(groupText));
+
             string compressed = await ExecuteBufferedTurnAsync(session, prompt, request, cancellationToken)
                 .ConfigureAwait(false);
             reduced.Add(compressed.Trim(' ', '\r', '\n', '`'));
         }
-        return await ReduceSummariesAsync(session, request, reduced, cancellationToken).ConfigureAwait(false);
+
+        return await ReduceSummariesAsync(session, request, reduced, cancellationToken, joined.Length)
+            .ConfigureAwait(false);
     }
 
     private async Task<string> ExecuteBufferedTurnAsync(
