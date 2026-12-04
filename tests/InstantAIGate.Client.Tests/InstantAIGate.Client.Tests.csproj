@@ -1,36 +1,36 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-	<TargetFramework>net10.0</TargetFramework>
-	<ImplicitUsings>enable</ImplicitUsings>
-	<Nullable>enable</Nullable>
-	<IsPackable>false</IsPackable>
-	<OutputType>Exe</OutputType>
-	<Version>1.7.0</Version>
-	<UseVSTest>false</UseVSTest>
-	<UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
-	<TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <OutputType>Exe</OutputType>
+    <Version>1.8.0</Version>
+    <UseVSTest>false</UseVSTest>
+    <UseMicrosoftTestingPlatformRunner>true</UseMicrosoftTestingPlatformRunner>
+    <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
   </PropertyGroup>
   <ItemGroup>
-	<!-- WHY: streaming and push-stream tests host an in-process stub hub and drive the real
+    <!-- WHY: streaming and push-stream tests host an in-process stub hub and drive the real
 		 HubConnection against it. The SDK project brings only the SignalR client stack, so the
 		 server-side framework must be referenced explicitly for Hub, MapHub and TestServer to
 		 compile. This FrameworkReference also supplies Microsoft.Extensions.DependencyInjection,
 		 so no separate package reference is needed for the registration tests (avoids NU1510). -->
-	<FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
   </ItemGroup>
   <ItemGroup>
-	<!-- WHY: supplies Microsoft.AspNetCore.TestHost (in-memory TestServer) so streaming, surgery,
+    <!-- WHY: supplies Microsoft.AspNetCore.TestHost (in-memory TestServer) so streaming, surgery,
 		 and push-stream contracts are proven deterministically without a live gateway, network,
 		 or native model. Version aligned with InstantAIGate.Core.Tests. -->
-	<PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.14" />
-	<PackageReference Include="xunit.v3" Version="4.0.2" />
-	<PackageReference Include="xunit.v3.runner.inproc.console" Version="4.0.2" />
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.14" />
+    <PackageReference Include="xunit.v3" Version="4.0.2" />
+    <PackageReference Include="xunit.v3.runner.inproc.console" Version="4.0.2" />
   </ItemGroup>
   <ItemGroup>
-	<ProjectReference Include="..\..\src\InstantAIGate.Client\InstantAIGate.Client.csproj" />
+    <ProjectReference Include="..\..\src\InstantAIGate.Client\InstantAIGate.Client.csproj" />
   </ItemGroup>
   <ItemGroup>
-	<Using Include="Xunit" />
+    <Using Include="Xunit" />
   </ItemGroup>
 </Project>
