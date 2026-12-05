@@ -24,6 +24,9 @@
     <ProjectReference Include="..\InstantAIGate.Dashboard\InstantAIGate.Dashboard.csproj" />
   </ItemGroup>
   <ItemGroup>
+	 <Content Include="..\..\LICENSE.txt" Link="LICENSE.txt">
+		  <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+	 </Content>
     <Content Include="..\..\config\model_catalog.json" Link="config\model_catalog.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
