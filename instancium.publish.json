@@ -24,7 +24,7 @@
   "catalog": {
     "id": "instant-ai-gate",
     "displayName": "InstantAIGate",
-    "description": "Local AI inference gateway with SignalR transport and chat/map-reduce APIs.",
+    "description": "Deterministic local AI inference gateway (llama.cpp, Vulkan/CPU) with multi-model VRAM pooling, direct KV-cache control, SignalR streaming, native embeddings, and RAM-only attachments.",
     "type": "app",
     "channel": "stable",
     "executable": "InstantAIGate.Server.exe",
