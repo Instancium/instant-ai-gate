@@ -28,6 +28,8 @@ internal static class GatewayOptionsCloner
         {
             BaseUrl = source.BaseUrl,
             HubPath = source.HubPath,
+            AttachmentsPath = source.AttachmentsPath,
+            InlineAttachmentThresholdBytes = source.InlineAttachmentThresholdBytes,
             ApiKey = source.ApiKey,
             ClientId = string.IsNullOrWhiteSpace(clientIdOverride) ? source.ClientId : clientIdOverride.Trim(),
             EmbeddingRepoId = embeddingRepoIdOverride ?? source.EmbeddingRepoId,

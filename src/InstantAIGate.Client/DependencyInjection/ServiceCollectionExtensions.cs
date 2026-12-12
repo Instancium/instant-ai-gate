@@ -1,6 +1,7 @@
 namespace InstantAIGate.Client.DependencyInjection;
 
 using System;
+using InstantAIGate.Client.Attachments;
 using InstantAIGate.Client.Chat;
 using InstantAIGate.Client.Configuration;
 using InstantAIGate.Client.Embeddings;
@@ -11,17 +12,17 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 /// <summary>
 /// Dependency injection registration extensions for <c>InstantAIGate.Client</c>.
-/// Wires the shared SignalR connection and capability-segregated clients as singletons
-/// so all consumers share a single authenticated hub transport.
+/// Wires the shared SignalR connection, Claim-Check HTTP attachment client, and
+/// capability-segregated clients as singletons so all consumers share a consistent transport.
 /// </summary>
 public static class ServiceCollectionExtensions
 {
     /// <summary>
     /// Registers <see cref="GatewayOptions"/>, <see cref="IGatewayConnection"/>,
-    /// <see cref="IGatewayConnectionPool"/>, <see cref="IChatClientFactory"/>,
-    /// <see cref="IChatMapReduceClient"/>, <see cref="IGatewayEmbeddingClient"/>,
-    /// <see cref="IGatewayStatusWatcher"/>, and <see cref="IGatewayTelemetryClient"/>
-    /// in the service collection.
+    /// <see cref="IGatewayConnectionPool"/>, <see cref="IGatewayAttachmentClient"/>,
+    /// <see cref="IChatClientFactory"/>, <see cref="IChatMapReduceClient"/>,
+    /// <see cref="IGatewayEmbeddingClient"/>, <see cref="IGatewayStatusWatcher"/>, and
+    /// <see cref="IGatewayTelemetryClient"/> in the service collection.
     /// </summary>
     /// <param name="services">The target <see cref="IServiceCollection"/>.</param>
     /// <param name="configure">Callback used to configure <see cref="GatewayOptions"/>.</param>
@@ -39,6 +40,7 @@ public static class ServiceCollectionExtensions
 
         services.TryAddSingleton<IGatewayConnection, GatewayConnection>();
         services.TryAddSingleton<IGatewayConnectionPool, GatewayConnectionPool>();
+        services.TryAddSingleton<IGatewayAttachmentClient, GatewayAttachmentClient>();
         services.TryAddSingleton<IChatClientFactory, GatewayChatClientFactory>();
         services.TryAddSingleton<IChatMapReduceClient, ChatMapReduceClient>();
         services.TryAddSingleton<IGatewayEmbeddingClient, GatewayEmbeddingClient>();

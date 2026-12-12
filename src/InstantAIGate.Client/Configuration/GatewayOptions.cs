@@ -4,8 +4,8 @@ using System;
 
 /// <summary>
 /// Configuration options for connecting to and authenticating with an InstantAIGate server.
-/// Centralizing endpoint, identity, and model routing settings ensures all capability clients
-/// share a consistent transport configuration.
+/// Centralizing endpoint, identity, attachment staging, and model routing settings ensures all
+/// capability clients share a consistent transport configuration.
 /// </summary>
 public sealed class GatewayOptions
 {
@@ -21,7 +21,22 @@ public sealed class GatewayOptions
     public string HubPath { get; set; } = "/hub/gateway";
 
     /// <summary>
-    /// Gets or sets the Bearer API key used to authenticate SignalR connections with the gateway.
+    /// Gets or sets the relative HTTP path for Claim-Check binary attachment uploads.
+    /// Defaults to <c>/api/attachments</c>.
+    /// </summary>
+    public string AttachmentsPath { get; set; } = "/api/attachments";
+
+    /// <summary>
+    /// Gets or sets the optional byte threshold at or below which <see cref="Attachments.IGatewayAttachmentClient.PrepareAttachmentPartAsync(ReadOnlyMemory{byte}, string, System.Threading.CancellationToken)"/>
+    /// may inline an attachment as <c>ImageBase64Content</c> directly over SignalR instead of
+    /// issuing an HTTP Claim-Check upload.
+    /// Set to <c>0</c> to always upload binary attachments over HTTP regardless of size.
+    /// Defaults to 16,384 bytes (16 KiB).
+    /// </summary>
+    public int InlineAttachmentThresholdBytes { get; set; } = 16_384;
+
+    /// <summary>
+    /// Gets or sets the Bearer API key used to authenticate SignalR and HTTP requests with the gateway.
     /// </summary>
     public string ApiKey { get; set; } = string.Empty;
 
@@ -86,9 +101,9 @@ public sealed class GatewayOptions
     /// if the options cannot produce a valid authenticated gateway connection.
     /// </summary>
     /// <exception cref="InvalidOperationException">
-    /// Thrown when <see cref="BaseUrl"/> is invalid, <see cref="HubPath"/> is empty,
-    /// <see cref="ApiKey"/> is missing, <see cref="ClientId"/> is empty,
-    /// <see cref="ExpectedEmbeddingDimension"/> is non-positive, or
+    /// Thrown when <see cref="BaseUrl"/> is invalid, <see cref="HubPath"/> or <see cref="AttachmentsPath"/>
+    /// is empty, <see cref="InlineAttachmentThresholdBytes"/> is negative, <see cref="ApiKey"/> is missing,
+    /// <see cref="ClientId"/> is empty, <see cref="ExpectedEmbeddingDimension"/> is non-positive, or
     /// <see cref="StreamCompletionGracePeriod"/> is non-positive.
     /// </exception>
     public void Validate()
@@ -101,6 +116,16 @@ public sealed class GatewayOptions
         if (string.IsNullOrWhiteSpace(HubPath))
         {
             throw new InvalidOperationException("GatewayOptions.HubPath must not be empty.");
+        }
+
+        if (string.IsNullOrWhiteSpace(AttachmentsPath))
+        {
+            throw new InvalidOperationException("GatewayOptions.AttachmentsPath must not be empty.");
+        }
+
+        if (InlineAttachmentThresholdBytes < 0)
+        {
+            throw new InvalidOperationException("GatewayOptions.InlineAttachmentThresholdBytes must not be negative.");
         }
 
         if (string.IsNullOrWhiteSpace(ApiKey))
@@ -133,6 +158,19 @@ public sealed class GatewayOptions
         Validate();
         var trimmedBase = BaseUrl.TrimEnd('/');
         var normalizedPath = HubPath.StartsWith('/') ? HubPath : "/" + HubPath;
+        return new Uri($"{trimmedBase}{normalizedPath}", UriKind.Absolute);
+    }
+
+    /// <summary>
+    /// Combines <see cref="BaseUrl"/> and <see cref="AttachmentsPath"/> into the absolute HTTP
+    /// Claim-Check upload <see cref="Uri"/>.
+    /// </summary>
+    /// <returns>The resolved absolute attachments endpoint URI.</returns>
+    public Uri GetAttachmentsUrl()
+    {
+        Validate();
+        var trimmedBase = BaseUrl.TrimEnd('/');
+        var normalizedPath = AttachmentsPath.StartsWith('/') ? AttachmentsPath : "/" + AttachmentsPath;
         return new Uri($"{trimmedBase}{normalizedPath}", UriKind.Absolute);
     }
 }
