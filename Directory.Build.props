@@ -4,7 +4,7 @@
   <!-- ===================================================================== -->
   <PropertyGroup>
     <!-- Unified SemVer version (managed by Supplier during release) -->
-    <Version>1.10.1</Version>
+    <Version>1.10.2</Version>
     <!-- Product identification -->
     <Product>InstantAIGate</Product>
     <Description>
