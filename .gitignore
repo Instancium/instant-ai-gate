@@ -43,6 +43,7 @@ dist/
 # Dependencies
 node_modules/
 vendor/
+nupkg/
 
 # Logs
 *.log
