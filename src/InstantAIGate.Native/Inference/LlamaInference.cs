@@ -715,10 +715,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                                 throw new InvalidOperationException($"mtmd_tokenize failed with code: {tokResult}");
                             }
 
-                            // WHY n_tokens NOT n_pos: for M-RoPE models (Qwen2-VL / Qwen3-VL), n_pos returns
-                            // max(nx, ny) (e.g. 128 for 4096x1024), whereas n_tokens returns the actual vision
-                            // token count nx*ny (4096). Checking n_tokens catches oversized images before
-                            // mtmd_helper_eval_chunks can trigger an uncatchable GGML_ABORT (0xc0000409).
                             (int exactTotalTokens, int exactTotalPositions, int exactVisionTokens, int maxSingleImageTokens) =
                                 MeasureTokenizedChunks(chunksHandle);
                             int effectiveIncoming = Math.Max(exactTotalTokens, exactTotalPositions);
@@ -868,9 +864,41 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
             IntPtr samplerChain = LlamaNative.llama_sampler_chain_init(samplerParams);
             try
             {
+                // Order: top_k narrows candidates before penalties/DRY (per llama.h),
+                // DRY with a 2048-token window and no newline breakers prevents whole-paragraph loops,
+                // and presence penalty damps motif collapse on Qwen3 models.
                 LlamaNative.llama_sampler_chain_add(
                     samplerChain,
                     LlamaNative.llama_sampler_init_top_k(overrideSettings?.TopK ?? 40));
+
+                int nVocab = LlamaNative.llama_vocab_n_tokens(vocab);
+                int penaltyLastN = overrideSettings?.PenaltyLastN ?? 256;
+                float repeatPenalty = overrideSettings?.RepeatPenalty ?? 1.1f;
+                if (nVocab > 0 && penaltyLastN != 0 && repeatPenalty > 0.0f)
+                {
+                    LlamaNative.llama_sampler_chain_add(
+                        samplerChain,
+                        LlamaNative.llama_sampler_init_penalties(
+                            nVocab,
+                            penaltyLastN,
+                            repeatPenalty,
+                            0.0f,
+                            0.4f));
+                }
+
+                IntPtr drySampler = LlamaNative.llama_sampler_init_dry(
+                    vocab,
+                    dryMultiplier: 0.8f,
+                    dryBase: 1.75f,
+                    dryAllowedLength: 4,
+                    dryPenaltyLastN: 2048,
+                    seqBreakers: IntPtr.Zero,
+                    numBreakers: 0);
+                if (drySampler != IntPtr.Zero)
+                {
+                    LlamaNative.llama_sampler_chain_add(samplerChain, drySampler);
+                }
+
                 LlamaNative.llama_sampler_chain_add(
                     samplerChain,
                     LlamaNative.llama_sampler_init_top_p(overrideSettings?.TopP ?? 0.9f, 1));
@@ -911,10 +939,31 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                         }
 
                         turnCt.ThrowIfCancellationRequested();
+                        // llama_sampler_sample invokes llama_sampler_accept internally (see llama.h).
                         int newTokenId = LlamaNative.llama_sampler_sample(samplerChain, ctxHandle, -1);
-                        LlamaNative.llama_sampler_accept(samplerChain, newTokenId);
                         if (LlamaNative.llama_vocab_is_eog(vocab, newTokenId))
                         {
+                            // Commit the EOG token (e.g. <|im_end|>) into KV-cache without computing logits
+                            // so subsequent turns see properly closed ChatML turn boundaries.
+                            if (currentPos < maxContextLimit)
+                            {
+                                unsafe
+                                {
+                                    ((int*)singleTokenBatch.Token)[0] = newTokenId;
+                                    ((int*)singleTokenBatch.Pos)[0] = currentPos;
+                                    ((int*)singleTokenBatch.NSeqId)[0] = 1;
+                                    ((int**)singleTokenBatch.SeqId)[0][0] = 0;
+                                    ((byte*)singleTokenBatch.Logits)[0] = 0;
+                                }
+
+                                singleTokenBatch.NTokens = 1;
+                                if (LlamaNative.llama_decode(ctxHandle, singleTokenBatch) == 0)
+                                {
+                                    currentPos++;
+                                    generatedTokens.Add(newTokenId);
+                                }
+                            }
+
                             hitEog = true;
                             break;
                         }

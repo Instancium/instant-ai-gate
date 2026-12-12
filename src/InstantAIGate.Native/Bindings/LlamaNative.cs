@@ -10,7 +10,6 @@ internal static partial class LlamaNative
     private const string LibraryName = "llama";
 
     #region Backend Management
-
     /// <summary>
     /// Accepts a token into the sampler to update its internal state.
     /// </summary>
@@ -46,11 +45,9 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_detach_threadpool(IntPtr ctx);
-
     #endregion
 
     #region Model Management
-
     /// <summary>
     /// Gets default model parameters.
     /// </summary>
@@ -237,27 +234,23 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr llama_get_model(IntPtr ctx);
-
     #endregion
 
     #region Context Management
-
     /// <summary>
-    /// Represents a chat message for template application. 
+    /// Represents a chat message for template application.
     /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct llama_chat_message
     {
         [MarshalAs(UnmanagedType.LPUTF8Str)]
         public string role;
-
         [MarshalAs(UnmanagedType.LPUTF8Str)]
         public string content;
     }
 
-
     /// <summary>
-    /// Applies the chat template to the list of messages. 
+    /// Applies the chat template to the list of messages.
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int llama_chat_apply_template(
@@ -323,11 +316,9 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern LlamaPoolingType llama_pooling_type(IntPtr ctx);
-
     #endregion
 
     #region Encoding and Decoding
-
     /// <summary>
     /// Encodes a batch of tokens.
     /// </summary>
@@ -363,11 +354,9 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr llama_get_embeddings_seq(IntPtr ctx, int seqId);
-
     #endregion
 
     #region Vocabulary
-
     /// <summary>
     /// Gets vocabulary type.
     /// </summary>
@@ -498,11 +487,9 @@ internal static partial class LlamaNative
         IntPtr text,
         int textSize,
         [MarshalAs(UnmanagedType.I1)] bool removeSpecial);
-
     #endregion
 
     #region Sampling
-
     /// <summary>
     /// Gets default sampler chain parameters.
     /// </summary>
@@ -601,21 +588,29 @@ internal static partial class LlamaNative
         float eta);
 
     /// <summary>
-    /// Initializes penalties sampler.
+    /// Initializes penalties sampler (matches llama_sampler_init_penalties in llama.h).
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr llama_sampler_init_penalties(
         int nVocab,
-        int specialEosId,
-        int linefeedId,
         int penaltyLastN,
         float penaltyRepeat,
         float penaltyFreq,
-        float penaltyPresent,
-        [MarshalAs(UnmanagedType.I1)] bool penalizeNl,
-        [MarshalAs(UnmanagedType.I1)] bool ignoreEos,
-        float softmaxTemp,
-        int nLogitsToKeep);
+        float penaltyPresent);
+
+    /// <summary>
+    /// Initializes DRY sampler to suppress multi-sentence and paragraph repetition loops
+    /// (matches llama_sampler_init_dry in llama.h).
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern IntPtr llama_sampler_init_dry(
+        IntPtr vocab,
+        float dryMultiplier,
+        float dryBase,
+        int dryAllowedLength,
+        int dryPenaltyLastN,
+        IntPtr seqBreakers,
+        nuint numBreakers);
 
     /// <summary>
     /// Samples a token.
@@ -628,11 +623,9 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern uint llama_sampler_get_seed(IntPtr sampler);
-
     #endregion
 
     #region Utilities
-
     /// <summary>
     /// Gets llama.cpp version string.
     /// </summary>
@@ -709,7 +702,6 @@ internal static partial class LlamaNative
     public static extern LlamaLoadMode llama_load_mode_from_str(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string str);
 
-
     /// <summary>
     /// Gets the current log callback and user data.
     /// </summary>
@@ -725,11 +717,9 @@ internal static partial class LlamaNative
     public static extern void llama_log_set(
         GgmlLogCallback logCallback,
         IntPtr userData);
-
     #endregion
 
     #region Performance
-
     /// <summary>
     /// Gets performance context data.
     /// </summary>
@@ -747,24 +737,12 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_perf_context_reset(IntPtr ctx);
-
     #endregion
-
 
     #region Batch Management
     /// <summary>
     /// Allocates a batch of tokens on the heap that can hold a maximum of n_tokens.
-    /// Each token can be assigned up to n_seq_max sequence ids.
-    /// The batch has to be freed with llama_batch_free().
-    /// If embd != 0, llama_batch.embd will be allocated with size of n_tokens * embd * sizeof(float).
-    /// Otherwise, llama_batch.token will be allocated to store n_tokens llama_token.
-    /// The rest of the llama_batch members are allocated with size n_tokens.
-    /// All members are left uninitialized.
     /// </summary>
-    /// <param name="nTokens">Maximum number of tokens the batch can hold.</param>
-    /// <param name="embd">Embedding size (0 for token-based batch).</param>
-    /// <param name="nSeqMax">Maximum number of sequence ids per token.</param>
-    /// <returns>Initialized llama_batch structure with allocated native memory.</returns>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern LlamaBatch llama_batch_init(
         int nTokens,
@@ -774,7 +752,6 @@ internal static partial class LlamaNative
     /// <summary>
     /// Frees a batch allocated by llama_batch_init().
     /// </summary>
-    /// <param name="batch">The batch structure to free.</param>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_batch_free(LlamaBatch batch);
     #endregion
@@ -818,7 +795,6 @@ internal static partial class LlamaNative
         IntPtr mem,
         int seqId);
     #endregion
-
 }
 
 /// <summary>
