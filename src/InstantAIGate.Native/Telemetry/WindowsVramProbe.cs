@@ -15,17 +15,12 @@ using System.Runtime.Versioning;
 /// software-adapter filter) and IDXGIAdapter3::QueryVideoMemoryInfo (budget and
 /// process-attributed usage). Device-wide usage is refined via PDH when available.
 /// </summary>
-/// <remarks>
-/// Works for NVIDIA, AMD and Intel adapters without proprietary SDKs. Software
-/// adapters (WARP / Basic Render Driver) are skipped. Any failure degrades to
-/// <see cref="VramProbeResult.Unavailable"/>; the probe never throws.
-/// </remarks>
 public sealed class WindowsVramProbe : IVramProbe, IDisposable
 {
     private const uint DxgiAdapterFlagSoftware = 2;
+    private const uint DxgiMemorySegmentGroupLocal = 0;
     private const int MaxAdapterCount = 64;
     private static readonly TimeSpan ReinitThrottle = TimeSpan.FromSeconds(30);
-
     private readonly ILogger<WindowsVramProbe> _logger;
     private readonly PdhGpuMemoryReader _pdhReader = new();
     private readonly object _syncLock = new();
@@ -45,6 +40,7 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
         {
             return VramProbeResult.Unavailable;
         }
+
         lock (_syncLock)
         {
             try
@@ -54,32 +50,41 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
                 {
                     return VramProbeResult.Unavailable;
                 }
+
                 long dedicatedTotal = 0;
+                long largestDedicated = 0;
                 long budget = 0;
                 long currentUsage = 0;
                 string providerName = "DXGI (Windows)";
+
                 foreach (AdapterEntry entry in _adapters)
                 {
-                    dedicatedTotal += (long)(ulong)entry.Description.DedicatedVideoMemory;
-                    if (providerName.Length <= 16 && !string.IsNullOrWhiteSpace(entry.Description.Description))
+                    long adapterDedicated = (long)(ulong)entry.Description.DedicatedVideoMemory;
+                    dedicatedTotal += adapterDedicated;
+                    if (adapterDedicated >= largestDedicated && !string.IsNullOrWhiteSpace(entry.Description.Description))
                     {
+                        largestDedicated = adapterDedicated;
                         providerName = $"DXGI: {entry.Description.Description.Trim()}";
                     }
+
                     if (entry.Adapter3 is null)
                     {
                         continue;
                     }
-                    if (entry.Adapter3.QueryVideoMemoryInfo(0, out D3DQueryVideoMemoryInfo info) == 0)
+
+                    if (entry.Adapter3.QueryVideoMemoryInfo(0, DxgiMemorySegmentGroupLocal, out D3DQueryVideoMemoryInfo info) == 0)
                     {
                         budget += (long)info.Budget;
                         currentUsage += (long)info.CurrentUsage;
                     }
                 }
+
                 long totalBytes = dedicatedTotal > 0 ? dedicatedTotal : budget;
                 if (totalBytes <= 0)
                 {
                     return VramProbeResult.Unavailable;
                 }
+
                 long deviceUsedBytes = _pdhReader.TryGetDeviceDedicatedUsageBytes(out long pdhUsedBytes)
                     ? pdhUsedBytes
                     : currentUsage;
@@ -100,10 +105,12 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
         {
             return;
         }
+
         if (_initFailed && DateTimeOffset.UtcNow - _lastInitAttempt < ReinitThrottle)
         {
             return;
         }
+
         _lastInitAttempt = DateTimeOffset.UtcNow;
         _adapters = TryEnumerateAdapters();
         _initFailed = _adapters is null || _adapters.Count == 0;
@@ -117,6 +124,7 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
         {
             return null;
         }
+
         var result = new List<AdapterEntry>();
         try
         {
@@ -127,12 +135,14 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
                 {
                     return null;
                 }
+
                 for (uint index = 0; index < MaxAdapterCount; index++)
                 {
                     if (factory.EnumAdapters1(index, out IntPtr adapterPtr) != 0 || adapterPtr == IntPtr.Zero)
                     {
                         break;
                     }
+
                     try
                     {
                         object adapterRcw = Marshal.GetObjectForIUnknown(adapterPtr);
@@ -161,6 +171,7 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
         {
             Marshal.Release(factoryPtr);
         }
+
         return result;
     }
 
@@ -170,18 +181,21 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
         {
             return;
         }
+
         _disposed = true;
         _pdhReader.Dispose();
         if (!OperatingSystem.IsWindows())
         {
             return;
         }
+
         lock (_syncLock)
         {
             if (_adapters is null)
             {
                 return;
             }
+
             foreach (AdapterEntry entry in _adapters)
             {
                 try
@@ -192,6 +206,7 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
                 {
                 }
             }
+
             _adapters = null;
         }
     }
@@ -199,7 +214,6 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
     private sealed record AdapterEntry(IDXGIAdapter1 Adapter, IDXGIAdapter3? Adapter3, DxgiAdapterDesc1 Description);
 
     #region DXGI interop
-
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     internal struct DxgiAdapterDesc1
     {
@@ -231,53 +245,66 @@ public sealed class WindowsVramProbe : IVramProbe, IDisposable
     [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IDXGIFactory1
     {
-        int SetPrivateData(ref Guid name, int dataSize, IntPtr pData);
-        int SetPrivateDataInterface(ref Guid name, IntPtr pUnknown);
-        int GetPrivateData(ref Guid name, ref int dataSize, IntPtr pData);
-        int GetParent(ref Guid riid, out IntPtr ppParent);
-        int GetDevice(ref Guid riid, out IntPtr ppDevice);
-        int EnumAdapters(uint adapter, out IntPtr ppAdapter);
-        int MakeWindowAssociation(IntPtr windowHandle, uint flags);
-        int GetWindowAssociation(out IntPtr pWindowHandle);
-        int CreateSwapChain(IntPtr pDevice, IntPtr pDesc, out IntPtr ppSwapChain);
-        int CreateSoftwareAdapter(IntPtr module, out IntPtr ppAdapter);
-        int EnumAdapters1(uint adapter, out IntPtr ppAdapter);
-        bool IsCurrent();
+        // IDXGIObject (vtable slots 3..6)
+        [PreserveSig] int SetPrivateData(ref Guid name, uint dataSize, IntPtr pData);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr pUnknown);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref uint dataSize, IntPtr pData);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr ppParent);
+
+        // IDXGIFactory (vtable slots 7..11)
+        [PreserveSig] int EnumAdapters(uint adapter, out IntPtr ppAdapter);
+        [PreserveSig] int MakeWindowAssociation(IntPtr windowHandle, uint flags);
+        [PreserveSig] int GetWindowAssociation(out IntPtr pWindowHandle);
+        [PreserveSig] int CreateSwapChain(IntPtr pDevice, IntPtr pDesc, out IntPtr ppSwapChain);
+        [PreserveSig] int CreateSoftwareAdapter(IntPtr module, out IntPtr ppAdapter);
+
+        // IDXGIFactory1 (vtable slots 12..13)
+        [PreserveSig] int EnumAdapters1(uint adapter, out IntPtr ppAdapter);
+        [PreserveSig] [return: MarshalAs(UnmanagedType.Bool)] bool IsCurrent();
     }
 
     [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IDXGIAdapter1
     {
-        int SetPrivateData(ref Guid name, int dataSize, IntPtr pData);
-        int SetPrivateDataInterface(ref Guid name, IntPtr pUnknown);
-        int GetPrivateData(ref Guid name, ref int dataSize, IntPtr pData);
-        int GetParent(ref Guid riid, out IntPtr ppParent);
-        int GetDevice(ref Guid riid, out IntPtr ppDevice);
-        int EnumOutputs(uint output, out IntPtr ppOutput);
-        int GetDescReserved(IntPtr pDesc);
-        int ComparePreferenceReserved(IntPtr pDesc1, IntPtr pDesc2);
-        int GetDesc1(out DxgiAdapterDesc1 pDesc);
-        int IsRemoteReserved(out int remote);
+        // IDXGIObject (vtable slots 3..6)
+        [PreserveSig] int SetPrivateData(ref Guid name, uint dataSize, IntPtr pData);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr pUnknown);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref uint dataSize, IntPtr pData);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr ppParent);
+
+        // IDXGIAdapter (vtable slots 7..9)
+        [PreserveSig] int EnumOutputs(uint output, out IntPtr ppOutput);
+        [PreserveSig] int GetDesc(IntPtr pDesc);
+        [PreserveSig] int CheckInterfaceSupport(ref Guid interfaceName, out long umdVersion);
+
+        // IDXGIAdapter1 (vtable slot 10)
+        [PreserveSig] int GetDesc1(out DxgiAdapterDesc1 pDesc);
     }
 
     [ComImport, Guid("6459a394-9ef0-4413-9469-bad981e37a2b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     internal interface IDXGIAdapter3
     {
-        int SetPrivateData(ref Guid name, int dataSize, IntPtr pData);
-        int SetPrivateDataInterface(ref Guid name, IntPtr pUnknown);
-        int GetPrivateData(ref Guid name, ref int dataSize, IntPtr pData);
-        int GetParent(ref Guid riid, out IntPtr ppParent);
-        int GetDevice(ref Guid riid, out IntPtr ppDevice);
-        int EnumOutputs(uint output, out IntPtr ppOutput);
-        int GetDescReserved(IntPtr pDesc);
-        int ComparePreferenceReserved(IntPtr pDesc1, IntPtr pDesc2);
-        int GetDesc1(out DxgiAdapterDesc1 pDesc);
-        int IsRemoteReserved(out int remote);
-        int GetDesc2Reserved(IntPtr pDesc);
-        int RegisterHardwareContentProtectionTeardownStatusNotificationReserved(IntPtr hEvent, out long cookie);
-        int UnregisterHardwareContentProtectionTeardownStatusNotificationReserved(long cookie);
-        int QueryVideoMemoryInfo(uint nodeIndex, out D3DQueryVideoMemoryInfo pVideoMemoryInfo);
-    }
+        // IDXGIObject (vtable slots 3..6)
+        [PreserveSig] int SetPrivateData(ref Guid name, uint dataSize, IntPtr pData);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr pUnknown);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref uint dataSize, IntPtr pData);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr ppParent);
 
+        // IDXGIAdapter (vtable slots 7..9)
+        [PreserveSig] int EnumOutputs(uint output, out IntPtr ppOutput);
+        [PreserveSig] int GetDesc(IntPtr pDesc);
+        [PreserveSig] int CheckInterfaceSupport(ref Guid interfaceName, out long umdVersion);
+
+        // IDXGIAdapter1 (vtable slot 10)
+        [PreserveSig] int GetDesc1(out DxgiAdapterDesc1 pDesc);
+
+        // IDXGIAdapter2 (vtable slot 11)
+        [PreserveSig] int GetDesc2(IntPtr pDesc);
+
+        // IDXGIAdapter3 (vtable slots 12..14)
+        [PreserveSig] int RegisterHardwareContentProtectionTeardownStatusEvent(IntPtr hEvent, out uint cookie);
+        [PreserveSig] void UnregisterHardwareContentProtectionTeardownStatus(uint cookie);
+        [PreserveSig] int QueryVideoMemoryInfo(uint nodeIndex, uint memorySegmentGroup, out D3DQueryVideoMemoryInfo pVideoMemoryInfo);
+    }
     #endregion
 }

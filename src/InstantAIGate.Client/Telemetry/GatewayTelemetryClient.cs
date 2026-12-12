@@ -75,6 +75,15 @@ public sealed class GatewayTelemetryClient : IGatewayTelemetryClient
     }
 
     /// <inheritdoc />
+    public async Task<GatewayResourceHeadroom> GetResourceHeadroomAsync(CancellationToken cancellationToken = default)
+    {
+        var hub = await _connection.GetConnectedHubAsync(cancellationToken).ConfigureAwait(false);
+        return await hub.InvokeAsync<GatewayResourceHeadroom>(
+            GatewayHubMethods.GetResourceHeadroomAsync,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
     public async Task<int> GetSessionTokenCountAsync(string sessionId, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);

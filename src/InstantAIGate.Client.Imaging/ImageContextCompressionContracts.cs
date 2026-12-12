@@ -10,7 +10,7 @@ public enum ImageCompressionMode
     /// <summary>Zero-mutation pass-through: return original bytes untouched without re-encoding.</summary>
     None = 0,
 
-    /// <summary>Downscale and re-encode to JPEG until the image fits token and payload budgets.</summary>
+    /// <summary>Downscale and re-encode to JPEG until the image fits token, VRAM, and payload budgets.</summary>
     FitToContextBudget = 1
 }
 
@@ -25,13 +25,13 @@ public enum ImageCompressionPreset
     /// <summary>Disables compression and sends original image bytes verbatim.</summary>
     Original = 1,
 
-    /// <summary>High visual fidelity occupying up to 45% of the context window.</summary>
+    /// <summary>High visual fidelity occupying up to 45% of the context window (capped at 2,304 tokens/image).</summary>
     High = 2,
 
-    /// <summary>Balanced detail and token footprint occupying up to 33% of the context window.</summary>
+    /// <summary>Balanced detail and token footprint occupying up to 33% of the context window (capped at 1,536 tokens/image).</summary>
     Balanced = 3,
 
-    /// <summary>Aggressive token savings occupying up to 20% of the context window.</summary>
+    /// <summary>Aggressive token savings occupying up to 20% of the context window (capped at 1,024 tokens/image).</summary>
     Compact = 4
 }
 
@@ -52,6 +52,27 @@ public sealed class ImageContextCompressionOptions
     /// When multiple images are attached to one turn, this budget is divided evenly across them.
     /// </summary>
     public double MaxContextFraction { get; set; } = 0.33;
+
+    /// <summary>
+    /// Gets or sets an optional absolute upper bound on vision tokens allocated per image.
+    /// WHY CAP: large context windows (16K, 32K, 64K) increase KV-cache VRAM pressure; without
+    /// a per-image cap, a fixed <see cref="MaxContextFraction"/> paradoxically grows vision
+    /// scratchpad allocations right when free VRAM is smallest.
+    /// </summary>
+    public int? MaxTokenBudgetPerImage { get; set; }
+
+    /// <summary>
+    /// Gets or sets the baseline free GPU VRAM reserve in megabytes left untouched when
+    /// <see cref="ImageContextCompressionRequest.AvailableVramBytes"/> is supplied. Defaults to 384 MB.
+    /// </summary>
+    public int MinFreeVramMbForVision { get; set; } = 384;
+
+    /// <summary>
+    /// Gets or sets the estimated vision encoder scratchpad cost in megabytes per 1,000 vision
+    /// tokens when scaling budgets against <see cref="ImageContextCompressionRequest.AvailableVramBytes"/>.
+    /// Set to <c>0</c> to disable VRAM-based token throttling. Defaults to 256 MB.
+    /// </summary>
+    public int VisionVramMbPer1000Tokens { get; set; } = 256;
 
     /// <summary>
     /// Gets or sets the initial JPEG quality (1..100).
@@ -110,6 +131,7 @@ public sealed class ImageContextCompressionOptions
             {
                 Mode = ImageCompressionMode.FitToContextBudget,
                 MaxContextFraction = 0.45,
+                MaxTokenBudgetPerImage = 2304,
                 InitialJpegQuality = 90,
                 MinJpegQuality = 72,
                 QualityStep = 6,
@@ -120,6 +142,7 @@ public sealed class ImageContextCompressionOptions
             {
                 Mode = ImageCompressionMode.FitToContextBudget,
                 MaxContextFraction = 0.33,
+                MaxTokenBudgetPerImage = 1536,
                 InitialJpegQuality = 82,
                 MinJpegQuality = 58,
                 QualityStep = 6,
@@ -130,6 +153,7 @@ public sealed class ImageContextCompressionOptions
             {
                 Mode = ImageCompressionMode.FitToContextBudget,
                 MaxContextFraction = 0.20,
+                MaxTokenBudgetPerImage = 1024,
                 InitialJpegQuality = 72,
                 MinJpegQuality = 48,
                 QualityStep = 6,
@@ -138,7 +162,6 @@ public sealed class ImageContextCompressionOptions
             },
             _ => new ImageContextCompressionOptions()
         };
-
         options.Validate();
         return options;
     }
@@ -158,6 +181,21 @@ public sealed class ImageContextCompressionOptions
             || MaxContextFraction <= 0.0 || MaxContextFraction > 0.90)
         {
             throw new InvalidOperationException("MaxContextFraction must be in (0.0, 0.90].");
+        }
+
+        if (MaxTokenBudgetPerImage is <= 0)
+        {
+            throw new InvalidOperationException("MaxTokenBudgetPerImage must be positive when specified.");
+        }
+
+        if (MinFreeVramMbForVision < 0)
+        {
+            throw new InvalidOperationException("MinFreeVramMbForVision must not be negative.");
+        }
+
+        if (VisionVramMbPer1000Tokens < 0)
+        {
+            throw new InvalidOperationException("VisionVramMbPer1000Tokens must not be negative.");
         }
 
         if (InitialJpegQuality < 1 || InitialJpegQuality > 100)
@@ -210,12 +248,19 @@ public sealed class ImageContextCompressionOptions
 /// <param name="ContextWindowTokens">Model context window size in tokens.</param>
 /// <param name="ImageCountInTurn">Number of images sharing the turn budget.</param>
 /// <param name="Options">Validated compression policy.</param>
+/// <param name="AvailableVramBytes">
+/// Optional live free GPU VRAM reported by gateway headroom telemetry (for example
+/// <c>IGatewayTelemetryClient.GetResourceHeadroomAsync</c>). When supplied in
+/// <see cref="ImageCompressionMode.FitToContextBudget"/> mode, the per-image token budget is
+/// additionally bounded to fit the remaining VRAM headroom. Ignored in <see cref="ImageCompressionMode.None"/> mode.
+/// </param>
 public sealed record ImageContextCompressionRequest(
     byte[] ImageBytes,
     string MediaType,
     int ContextWindowTokens,
     int ImageCountInTurn,
-    ImageContextCompressionOptions Options);
+    ImageContextCompressionOptions Options,
+    long? AvailableVramBytes = null);
 
 /// <summary>
 /// Transparent result returned by <see cref="IImageContextCompressor"/> reporting exact original
@@ -260,7 +305,7 @@ public interface IImageContextCompressor
     /// Evaluates and optionally compresses a multimodal image according to <see cref="ImageContextCompressionRequest.Options"/>.
     /// Never mutates or re-encodes when <see cref="ImageCompressionMode.None"/> is active or the image already fits all limits.
     /// </summary>
-    /// <param name="request">Image payload, context window ceiling, turn image count, and compression policy.</param>
+    /// <param name="request">Image payload, context window ceiling, turn image count, optional VRAM headroom, and compression policy.</param>
     /// <returns>A transparent <see cref="ImageContextCompressionResult"/> describing the exact transformation.</returns>
     ImageContextCompressionResult Compress(ImageContextCompressionRequest request);
 }

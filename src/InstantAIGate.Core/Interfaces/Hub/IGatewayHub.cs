@@ -2,13 +2,14 @@ namespace InstantAIGate.Core.Interfaces.Hub;
 
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Status;
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 
 /// <summary>
 /// Defines the server-side hub contract exposed to remote clients (Data Plane).
 /// Facilitates session lifecycle, chat streaming, graceful cancellation, deterministic KV-cache
-/// prefill, embeddings, and model pool discovery.
+/// prefill, embeddings, hardware headroom observation, and model pool discovery.
 /// Requires 'GatewayUser' policy.
 /// </summary>
 public interface IGatewayHub
@@ -98,6 +99,15 @@ public interface IGatewayHub
     /// </summary>
     /// <returns>A collection of native model details.</returns>
     Task<IEnumerable<NativeModelDetails>> GetLoadedModelsDetailsAsync();
+
+    /// <summary>
+    /// Retrieves live read-only GPU VRAM and host RAM headroom plus pressure warnings on the Data Plane.
+    /// WHY DATA PLANE: enables clients to warn users and manage their own context/image budgets
+    /// without requiring Admin Plane credentials.
+    /// </summary>
+    /// <returns>The current <see cref="GatewayResourceHeadroom"/> snapshot.</returns>
+    Task<GatewayResourceHeadroom> GetResourceHeadroomAsync() =>
+        throw new NotSupportedException($"'{GetType().FullName}' does not implement {nameof(GetResourceHeadroomAsync)}.");
 
     /// <summary>
     /// Subscribes the caller to real-time download progress updates for a specific model.

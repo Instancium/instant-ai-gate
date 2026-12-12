@@ -23,7 +23,6 @@ public class Program
     public static void Main(string[] args)
     {
         var builder = WebApplication.CreateBuilder(args);
-
         builder.Host.UseWindowsService(options =>
         {
             options.ServiceName = "InstantAIGate.Server";
@@ -35,6 +34,8 @@ public class Program
             builder.Configuration.GetSection(SessionSettings.SectionName));
         builder.Services.Configure<AttachmentStorageOptions>(
             builder.Configuration.GetSection(AttachmentStorageOptions.SectionName));
+        builder.Services.Configure<ResourceGuardSettings>(
+            builder.Configuration.GetSection(ResourceGuardSettings.SectionName));
 
         builder.Services.AddAuthorization(options =>
         {
@@ -114,7 +115,6 @@ public class Program
         app.MapAttachmentEndpoints();
         app.MapHub<GatewayHub>("/hub/gateway");
         app.MapFallbackToFile("index.html");
-
         app.Run();
     }
 }

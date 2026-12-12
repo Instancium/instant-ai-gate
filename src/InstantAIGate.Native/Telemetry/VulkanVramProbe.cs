@@ -13,13 +13,6 @@ using System.Runtime.InteropServices;
 /// VRAM visible to the ggml-vulkan backend on NVIDIA, AMD, Intel and MoltenVK hosts,
 /// on both Windows and Linux.
 /// </summary>
-/// <remarks>
-/// Function pointers are resolved once via <see cref="NativeLibrary"/> exports
-/// (no DllImport duplication across platforms). The Vulkan library handle is kept
-/// alive for the probe lifetime and released in <see cref="Dispose"/>.
-/// Any failure (missing runtime, CPU-only host, container) degrades to
-/// <see cref="VramProbeResult.Unavailable"/>; the probe never throws.
-/// </remarks>
 public sealed class VulkanVramProbe : IVramProbe, IDisposable
 {
     private const uint VkStructureTypeApplicationInfo = 0;
@@ -57,16 +50,19 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
         {
             return VramProbeResult.Unavailable;
         }
+
         lock (_syncLock)
         {
             if (_cacheValid)
             {
                 return new VramProbeResult(_cachedTotalBytes, 0, 0, ProviderName, true);
             }
+
             if (_functionsFailed)
             {
                 return VramProbeResult.Unavailable;
             }
+
             try
             {
                 if (!TryResolveFunctions())
@@ -74,12 +70,14 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
                     _functionsFailed = true;
                     return VramProbeResult.Unavailable;
                 }
+
                 long totalBytes = EnumerateDeviceLocalHeapBytes();
                 if (totalBytes <= 0)
                 {
                     _functionsFailed = true;
                     return VramProbeResult.Unavailable;
                 }
+
                 _cachedTotalBytes = totalBytes;
                 _cacheValid = true;
                 return new VramProbeResult(totalBytes, 0, 0, ProviderName, true);
@@ -102,12 +100,14 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
         {
             return true;
         }
+
         foreach (string libraryName in LibraryCandidates)
         {
             if (!NativeLibrary.TryLoad(libraryName, out IntPtr handle) || handle == IntPtr.Zero)
             {
                 continue;
             }
+
             if (NativeLibrary.TryGetExport(handle, "vkCreateInstance", out IntPtr createPtr) &&
                 NativeLibrary.TryGetExport(handle, "vkDestroyInstance", out IntPtr destroyPtr) &&
                 NativeLibrary.TryGetExport(handle, "vkEnumeratePhysicalDevices", out IntPtr enumeratePtr) &&
@@ -121,8 +121,10 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
                     Marshal.GetDelegateForFunctionPointer<VkGetPhysicalDeviceMemoryPropertiesProc>(memoryPropsPtr);
                 return true;
             }
+
             NativeLibrary.Free(handle);
         }
+
         _logger.LogDebug("Vulkan runtime library not found; skipping Vulkan VRAM probe.");
         return false;
     }
@@ -150,11 +152,13 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
             EnabledExtensionCount = 0,
             PpEnabledExtensionNames = null
         };
+
         IntPtr instance;
         if (_vkCreateInstance!(&createInfo, IntPtr.Zero, &instance) != 0 || instance == IntPtr.Zero)
         {
             return 0;
         }
+
         try
         {
             uint deviceCount = 0;
@@ -162,12 +166,14 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
             {
                 return 0;
             }
+
             uint readCount = Math.Min(deviceCount, MaxPhysicalDevices);
             IntPtr* devices = stackalloc IntPtr[(int)readCount];
             if (_vkEnumeratePhysicalDevices!(instance, &readCount, devices) != 0 || readCount == 0)
             {
                 return 0;
             }
+
             long totalDeviceLocalBytes = 0;
             for (uint deviceIndex = 0; deviceIndex < readCount; deviceIndex++)
             {
@@ -176,14 +182,15 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
                 uint heapCount = Math.Min(props.MemoryHeapCount, MaxMemoryHeaps);
                 for (uint heapIndex = 0; heapIndex < heapCount; heapIndex++)
                 {
-                    ulong heapSize = (ulong)props.MemoryHeaps[heapIndex * 2];
-                    uint heapFlags = (uint)props.MemoryHeaps[heapIndex * 2 + 1];
+                    ulong heapSize = props.MemoryHeaps[heapIndex * 2];
+                    uint heapFlags = (uint)(props.MemoryHeaps[(heapIndex * 2) + 1] & 0xFFFFFFFFUL);
                     if ((heapFlags & VkMemoryHeapDeviceLocalBit) != 0)
                     {
                         totalDeviceLocalBytes += (long)heapSize;
                     }
                 }
             }
+
             return totalDeviceLocalBytes;
         }
         finally
@@ -198,6 +205,7 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
         {
             return;
         }
+
         _disposed = true;
         lock (_syncLock)
         {
@@ -214,13 +222,13 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
                 catch
                 {
                 }
+
                 _libraryHandle = IntPtr.Zero;
             }
         }
     }
 
     #region Vulkan interop
-
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private unsafe delegate int VkCreateInstanceProc(VkInstanceCreateInfo* pCreateInfo, IntPtr pAllocator, IntPtr* pInstance);
 
@@ -260,18 +268,26 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
     }
 
     /// <summary>
-    /// VkPhysicalDeviceMemoryProperties with primitive-only fixed buffers:
-    /// MemoryTypes = 64 entries x 8 bytes as ulong[64];
-    /// MemoryHeaps = 16 entries x 16 bytes as ulong[32] (size, flags pairs).
+    /// Exact Vulkan C ABI layout for <c>VkPhysicalDeviceMemoryProperties</c> (520 bytes):
+    /// offset 0: uint32 memoryTypeCount;
+    /// offset 4: VkMemoryType[32] (32 x 8 = 256 bytes, 4-byte aligned -> 64 uints);
+    /// offset 260: uint32 memoryHeapCount;
+    /// offset 264: VkMemoryHeap[16] (16 x 16 = 256 bytes, 8-byte aligned -> 32 ulongs).
     /// </summary>
-    [StructLayout(LayoutKind.Sequential)]
+    [StructLayout(LayoutKind.Explicit, Size = 520)]
     private unsafe struct VkPhysicalDeviceMemoryProperties
     {
+        [FieldOffset(0)]
         public uint MemoryTypeCount;
-        public fixed ulong MemoryTypes[64];
+
+        [FieldOffset(4)]
+        public fixed uint MemoryTypes[64];
+
+        [FieldOffset(260)]
         public uint MemoryHeapCount;
+
+        [FieldOffset(264)]
         public fixed ulong MemoryHeaps[MaxMemoryHeaps * 2];
     }
-
     #endregion
 }

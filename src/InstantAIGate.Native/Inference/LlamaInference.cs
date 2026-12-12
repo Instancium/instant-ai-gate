@@ -3,13 +3,16 @@ namespace InstantAIGate.Native.Inference;
 using InstantAIGate.Core.Dtos.Config;
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Session;
+using InstantAIGate.Core.Dtos.Status;
 using InstantAIGate.Core.Exceptions;
 using InstantAIGate.Core.Interfaces.Inference;
 using InstantAIGate.Core.Interfaces.Infrastructure;
 using InstantAIGate.Core.Services.Inference;
+using InstantAIGate.Core.Services.Infrastructure;
 using InstantAIGate.Native.Bindings;
 using InstantAIGate.Native.Handles;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -22,11 +25,14 @@ using System.Threading.Tasks;
 
 public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDisposable
 {
+    private const long BytesPerMegabyte = 1024L * 1024L;
     private readonly IModelManager _modelManager;
     private readonly ILogger<LlamaInference> _logger;
     private readonly IMediaResolver _mediaResolver;
     private readonly ISessionInferenceManager _sessionManager;
     private readonly IBackendFacade _backendFacade;
+    private readonly IHardwareTelemetryProvider? _hardwareTelemetryProvider;
+    private readonly ResourceGuardSettings _resourceGuardSettings;
     private const int EvalTpsRefreshTokenInterval = 5;
     private bool _disposed;
 
@@ -35,13 +41,17 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         ILogger<LlamaInference> logger,
         IBackendFacade backendFacade,
         IMediaResolver mediaResolver,
-        ISessionInferenceManager sessionManager)
+        ISessionInferenceManager sessionManager,
+        IHardwareTelemetryProvider? hardwareTelemetryProvider = null,
+        IOptions<ResourceGuardSettings>? resourceGuardOptions = null)
     {
         _modelManager = modelManager;
         _logger = logger;
         _mediaResolver = mediaResolver;
         _sessionManager = sessionManager;
         _backendFacade = backendFacade;
+        _hardwareTelemetryProvider = hardwareTelemetryProvider;
+        _resourceGuardSettings = resourceGuardOptions?.Value ?? new ResourceGuardSettings();
     }
 
     public async Task<int> GetEmbeddingDimensionAsync(string modelId, CancellationToken ct = default)
@@ -145,7 +155,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         ArgumentNullException.ThrowIfNull(messages);
-
         if (!_sessionManager.TryGetSessionRepoId(sessionId, out var repoId) || string.IsNullOrEmpty(repoId))
         {
             throw new KeyNotFoundException($"Active session '{sessionId}' was not found.");
@@ -164,12 +173,10 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         using var sessionGate = await _sessionManager.AcquireSessionExecutionGateAsync(sessionId, ct);
         var inferenceCtx = await _sessionManager.GetOrCreateContextAsync(sessionId, ct);
         using var model = await _modelManager.AcquireModelAsync(repoId, ct);
-
         IntPtr ctxHandle = UnwrapContext(inferenceCtx.TextContext);
         IntPtr modelHandle = UnwrapModel(model);
         IntPtr vocab = LlamaNative.llama_model_get_vocab(modelHandle);
         IntPtr mtmdCtxHandle = inferenceCtx.VisionContext?.Handle is MtmdVisionHandle vh ? vh.Pointer : IntPtr.Zero;
-
         int pastTokens = _sessionManager.GetPastTokensCount(sessionId);
         string formatted = await ApplyChatTemplateInternalAsync(repoId, messages, addGenerationPrompt: false, ct);
         if (string.IsNullOrWhiteSpace(formatted))
@@ -197,7 +204,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
             ? await _mediaResolver.ResolveMediaAsync(mediaParts, ct)
             : null;
         var localImagePaths = mediaContext?.LocalFilePaths;
-
         if (deltaTokens.Length == 0 && (localImagePaths == null || localImagePaths.Count == 0))
         {
             return;
@@ -207,19 +213,19 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         uint maxContextLimit = activeConfig != null ? (uint)activeConfig.ContextSize : LlamaNative.llama_n_ctx(ctxHandle);
         int maxBatchSize = activeConfig?.BatchSize > 0 ? activeConfig.BatchSize : 512;
 
-        int estimatedTokens = deltaTokens.Length + ((localImagePaths?.Count ?? 0) * 1024);
-        if (pastTokens + estimatedTokens > maxContextLimit)
+        if ((localImagePaths == null || localImagePaths.Count == 0) && pastTokens + deltaTokens.Length > maxContextLimit)
         {
             throw new ContextOverflowException(
                 sessionId,
                 pastTokens,
-                estimatedTokens,
+                deltaTokens.Length,
                 reservedTokens: 0,
                 (int)maxContextLimit);
         }
 
         int currentPos = pastTokens;
         int decodedPromptTokens = 0;
+        bool contextInvalidated = false;
 
         try
         {
@@ -245,6 +251,7 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                         bitmapPtrs[i] = handle.DangerousGetHandle();
                     }
 
+                    string dimensionsSummary = DescribeBitmapDimensions(bitmapPtrs);
                     IntPtr rawHandle = MtmdNative.mtmd_input_chunks_init();
                     using var chunksHandle = new MtmdNative.MtmdInputChunksHandle(rawHandle);
                     IntPtr textPtr = Marshal.StringToCoTaskMemUTF8(formatted);
@@ -264,14 +271,54 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                             throw new InvalidOperationException($"mtmd_tokenize failed with code: {tokResult}");
                         }
 
-                        int evalResult = MtmdNative.mtmd_helper_eval_chunks(
-                            mtmdCtxHandle, ctxHandle, chunksHandle, pastTokens, 0, maxBatchSize, logits_last: false, out int newPos);
-                        if (evalResult != 0)
+                        (int exactTotalTokens, int exactTotalPositions, int exactVisionTokens, int maxSingleImageTokens) =
+                            MeasureTokenizedChunks(chunksHandle);
+                        int effectiveIncoming = Math.Max(exactTotalTokens, exactTotalPositions);
+                        if (pastTokens + effectiveIncoming > maxContextLimit)
                         {
-                            throw new InvalidOperationException($"mtmd_helper_eval_chunks failed: {evalResult}");
+                            throw new ContextOverflowException(
+                                sessionId,
+                                pastTokens,
+                                effectiveIncoming,
+                                reservedTokens: 0,
+                                (int)maxContextLimit);
                         }
 
-                        currentPos = newPos;
+                        AssertVisionSafetyAndHeadroom(
+                            sessionId,
+                            repoId,
+                            activeConfig,
+                            bitmapPtrs.Length,
+                            dimensionsSummary,
+                            exactTotalTokens,
+                            exactTotalPositions,
+                            exactVisionTokens,
+                            maxSingleImageTokens);
+
+                        int evalResult;
+                        try
+                        {
+                            evalResult = MtmdNative.mtmd_helper_eval_chunks(
+                                mtmdCtxHandle, ctxHandle, chunksHandle, pastTokens, 0, maxBatchSize, logits_last: false, out int newPos);
+                            currentPos = newPos;
+                        }
+                        catch (SEHException seh)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw CreateNativeFaultException(sessionId, repoId, "multimodal prefill (mtmd_helper_eval_chunks)", seh, isVision: true);
+                        }
+
+                        if (evalResult != 0)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw new GatewayOperationException(
+                                sessionId,
+                                GatewayErrorCode.InferenceFailed,
+                                $"mtmd_helper_eval_chunks failed with code {evalResult}. Session context was released cleanly to protect gateway stability.");
+                        }
+
                         decodedPromptTokens = deltaTokens.Length;
                     }
                     finally
@@ -289,21 +336,20 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
             }
             else
             {
-                unsafe
+                var batch = LlamaNative.llama_batch_init(maxBatchSize, 0, 1);
+                try
                 {
-                    var batch = LlamaNative.llama_batch_init(maxBatchSize, 0, 1);
-                    try
+                    for (int i = 0; i < deltaTokens.Length; i += maxBatchSize)
                     {
-                        int* tokenPtr = (int*)batch.Token;
-                        int* posPtr = (int*)batch.Pos;
-                        int* nSeqIdPtr = (int*)batch.NSeqId;
-                        int** seqIdPtr = (int**)batch.SeqId;
-                        byte* logitsPtr = (byte*)batch.Logits;
-
-                        for (int i = 0; i < deltaTokens.Length; i += maxBatchSize)
+                        ct.ThrowIfCancellationRequested();
+                        int evalBatchSize = Math.Min(deltaTokens.Length - i, maxBatchSize);
+                        unsafe
                         {
-                            ct.ThrowIfCancellationRequested();
-                            int evalBatchSize = Math.Min(deltaTokens.Length - i, maxBatchSize);
+                            int* tokenPtr = (int*)batch.Token;
+                            int* posPtr = (int*)batch.Pos;
+                            int* nSeqIdPtr = (int*)batch.NSeqId;
+                            int** seqIdPtr = (int**)batch.SeqId;
+                            byte* logitsPtr = (byte*)batch.Logits;
                             for (int j = 0; j < evalBatchSize; j++)
                             {
                                 tokenPtr[j] = deltaTokens[i + j];
@@ -312,39 +358,55 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                                 seqIdPtr[j][0] = 0;
                                 logitsPtr[j] = 0;
                             }
-
-                            batch.NTokens = evalBatchSize;
-                            int decodeRes = LlamaNative.llama_decode(ctxHandle, batch);
-                            if (decodeRes != 0)
-                            {
-                                throw new InvalidOperationException(
-                                    $"llama_decode failed during message prefill with code: {decodeRes}");
-                            }
-
-                            currentPos += evalBatchSize;
-                            decodedPromptTokens += evalBatchSize;
                         }
+
+                        batch.NTokens = evalBatchSize;
+                        int decodeRes;
+                        try
+                        {
+                            decodeRes = LlamaNative.llama_decode(ctxHandle, batch);
+                        }
+                        catch (SEHException seh)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw CreateNativeFaultException(sessionId, repoId, "message prefill (llama_decode)", seh, isVision: false);
+                        }
+
+                        if (decodeRes != 0)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw new InvalidOperationException(
+                                $"llama_decode failed during message prefill with code: {decodeRes}");
+                        }
+
+                        currentPos += evalBatchSize;
+                        decodedPromptTokens += evalBatchSize;
                     }
-                    finally
-                    {
-                        LlamaNative.llama_batch_free(batch);
-                    }
+                }
+                finally
+                {
+                    LlamaNative.llama_batch_free(batch);
                 }
             }
         }
         finally
         {
-            if (currentPos != pastTokens)
+            if (!contextInvalidated)
             {
-                _sessionManager.UpdatePastTokensCount(sessionId, currentPos);
-            }
+                if (currentPos != pastTokens)
+                {
+                    _sessionManager.UpdatePastTokensCount(sessionId, currentPos);
+                }
 
-            if (decodedPromptTokens > 0)
-            {
-                int[] toAppend = decodedPromptTokens == deltaTokens.Length
-                    ? deltaTokens
-                    : deltaTokens[..decodedPromptTokens];
-                _sessionManager.AppendSessionTokens(sessionId, toAppend);
+                if (decodedPromptTokens > 0)
+                {
+                    int[] toAppend = decodedPromptTokens == deltaTokens.Length
+                        ? deltaTokens
+                        : deltaTokens[..decodedPromptTokens];
+                    _sessionManager.AppendSessionTokens(sessionId, toAppend);
+                }
             }
         }
     }
@@ -407,20 +469,20 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         }
 
         int maxBatchSize = activeSettings.BatchSize > 0 ? activeSettings.BatchSize : 512;
-        unsafe
+        var batch = LlamaNative.llama_batch_init(maxBatchSize, 0, 1);
+        try
         {
-            var batch = LlamaNative.llama_batch_init(maxBatchSize, 0, 1);
-            try
+            for (int i = 0; i < tokens.Length; i += maxBatchSize)
             {
-                int* tokenPtr = (int*)batch.Token;
-                int* posPtr = (int*)batch.Pos;
-                int* nSeqIdPtr = (int*)batch.NSeqId;
-                int** seqIdPtr = (int**)batch.SeqId;
-                byte* logitsPtr = (byte*)batch.Logits;
-                for (int i = 0; i < tokens.Length; i += maxBatchSize)
+                ct.ThrowIfCancellationRequested();
+                int evalBatchSize = Math.Min(tokens.Length - i, maxBatchSize);
+                unsafe
                 {
-                    ct.ThrowIfCancellationRequested();
-                    int evalBatchSize = Math.Min(tokens.Length - i, maxBatchSize);
+                    int* tokenPtr = (int*)batch.Token;
+                    int* posPtr = (int*)batch.Pos;
+                    int* nSeqIdPtr = (int*)batch.NSeqId;
+                    int** seqIdPtr = (int**)batch.SeqId;
+                    byte* logitsPtr = (byte*)batch.Logits;
                     for (int j = 0; j < evalBatchSize; j++)
                     {
                         tokenPtr[j] = tokens[i + j];
@@ -429,19 +491,30 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                         seqIdPtr[j][0] = 0;
                         logitsPtr[j] = 1;
                     }
+                }
 
-                    batch.NTokens = evalBatchSize;
-                    int decodeRes = LlamaNative.llama_decode(ctxHandle, batch);
-                    if (decodeRes != 0)
-                    {
-                        throw new InvalidOperationException($"llama_decode failed for embedding generation with code: {decodeRes}");
-                    }
+                batch.NTokens = evalBatchSize;
+                int decodeRes;
+                try
+                {
+                    decodeRes = LlamaNative.llama_decode(ctxHandle, batch);
+                }
+                catch (SEHException seh)
+                {
+                    context.SuppressPool = true;
+                    throw CreateNativeFaultException(null, modelId, "embedding generation (llama_decode)", seh, isVision: false);
+                }
+
+                if (decodeRes != 0)
+                {
+                    context.SuppressPool = true;
+                    throw new InvalidOperationException($"llama_decode failed for embedding generation with code: {decodeRes}");
                 }
             }
-            finally
-            {
-                LlamaNative.llama_batch_free(batch);
-            }
+        }
+        finally
+        {
+            LlamaNative.llama_batch_free(batch);
         }
 
         float[]? rawEmbeddings = _backendFacade.GetEmbeddings(context.TextContext.Handle, 0);
@@ -504,15 +577,12 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         using var sessionGate = await _sessionManager.AcquireSessionExecutionGateAsync(sessionId, ct);
         using var turnScope = _sessionManager.BeginTurnCancellation(sessionId, ct);
         CancellationToken turnCt = turnScope.Token;
-
         var inferenceCtx = await _sessionManager.GetOrCreateContextAsync(sessionId, turnCt);
         using var model = await _modelManager.AcquireModelAsync(repoId, turnCt);
-
         IntPtr ctxHandle = UnwrapContext(inferenceCtx.TextContext);
         IntPtr modelHandle = UnwrapModel(model);
         IntPtr vocab = LlamaNative.llama_model_get_vocab(modelHandle);
         IntPtr mtmdCtxHandle = inferenceCtx.VisionContext?.Handle is MtmdVisionHandle vh ? vh.Pointer : IntPtr.Zero;
-
         int pastTokens = _sessionManager.GetPastTokensCount(sessionId);
         string formattedDelta = await ApplyChatTemplateInternalAsync(repoId, new[] { deltaMessage }, addGenerationPrompt: true, turnCt);
         int[] deltaTokens = await TokenizeDataAsync(repoId, formattedDelta, turnCt);
@@ -530,23 +600,23 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         var activeConfig = _modelManager.GetModelSettings(repoId) ?? _modelManager.GetActiveSettings(repoId);
         uint maxContextLimit = activeConfig != null ? (uint)activeConfig.ContextSize : LlamaNative.llama_n_ctx(ctxHandle);
         int maxBatchSize = activeConfig?.BatchSize > 0 ? activeConfig.BatchSize : 512;
-
         var mediaParts = deltaMessage.Parts?.Where(p => p is not TextContent).ToList() ?? new List<MessageContent>();
         using var mediaContext = mediaParts.Count > 0
             ? await _mediaResolver.ResolveMediaAsync(mediaParts, turnCt)
             : null;
         var localImagePaths = mediaContext?.LocalFilePaths;
 
-        int estimatedTokens = deltaTokens.Length + ((localImagePaths?.Count ?? 0) * 1024);
         int requiredReserve = overrideSettings?.MaxTokens > 0
             ? Math.Min(overrideSettings.MaxTokens, (int)(maxContextLimit * 0.5))
             : 256;
-        if (pastTokens + estimatedTokens + requiredReserve > maxContextLimit)
+
+        bool hasVisionInput = mtmdCtxHandle != IntPtr.Zero && localImagePaths != null && localImagePaths.Count > 0;
+        if (!hasVisionInput && pastTokens + deltaTokens.Length + requiredReserve > maxContextLimit)
         {
             throw new ContextOverflowException(
                 sessionId,
                 pastTokens,
-                estimatedTokens,
+                deltaTokens.Length,
                 requiredReserve,
                 (int)maxContextLimit);
         }
@@ -557,9 +627,15 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         int syncedPromptTokens = 0;
         var generatedTokens = new List<int>();
         int syncedGeneratedTokens = 0;
+        bool contextInvalidated = false;
 
         void SyncSessionCounters()
         {
+            if (contextInvalidated)
+            {
+                return;
+            }
+
             if (currentPos != syncedPastTokens)
             {
                 _sessionManager.UpdatePastTokensCount(sessionId, currentPos);
@@ -591,7 +667,7 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
 
         try
         {
-            if (mtmdCtxHandle != IntPtr.Zero && localImagePaths != null && localImagePaths.Count > 0)
+            if (hasVisionInput)
             {
                 if (turnScope.IsTurnCancellationRequested)
                 {
@@ -601,7 +677,7 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                 {
                     turnCt.ThrowIfCancellationRequested();
                     var bitmapHandles = new List<MtmdNative.MtmdBitmapHandle>();
-                    IntPtr[] bitmapPtrs = new IntPtr[localImagePaths.Count];
+                    IntPtr[] bitmapPtrs = new IntPtr[localImagePaths!.Count];
                     try
                     {
                         var opt = MtmdNative.mtmd_helper_init_opt_default();
@@ -619,6 +695,7 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                             bitmapPtrs[i] = handle.DangerousGetHandle();
                         }
 
+                        string dimensionsSummary = DescribeBitmapDimensions(bitmapPtrs);
                         IntPtr rawHandle = MtmdNative.mtmd_input_chunks_init();
                         using var chunksHandle = new MtmdNative.MtmdInputChunksHandle(rawHandle);
                         IntPtr textPtr = Marshal.StringToCoTaskMemUTF8(formattedDelta);
@@ -628,7 +705,7 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                             {
                                 Text = textPtr,
                                 TextLen = (UIntPtr)Encoding.UTF8.GetByteCount(formattedDelta),
-                                AddSpecial = true,
+                                AddSpecial = pastTokens == 0,
                                 ParseSpecial = true
                             };
                             int tokResult = MtmdNative.mtmd_tokenize(
@@ -638,11 +715,56 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                                 throw new InvalidOperationException($"mtmd_tokenize failed with code: {tokResult}");
                             }
 
-                            int evalResult = MtmdNative.mtmd_helper_eval_chunks(
-                                mtmdCtxHandle, ctxHandle, chunksHandle, pastTokens, 0, maxBatchSize, true, out int newPos);
+                            // WHY n_tokens NOT n_pos: for M-RoPE models (Qwen2-VL / Qwen3-VL), n_pos returns
+                            // max(nx, ny) (e.g. 128 for 4096x1024), whereas n_tokens returns the actual vision
+                            // token count nx*ny (4096). Checking n_tokens catches oversized images before
+                            // mtmd_helper_eval_chunks can trigger an uncatchable GGML_ABORT (0xc0000409).
+                            (int exactTotalTokens, int exactTotalPositions, int exactVisionTokens, int maxSingleImageTokens) =
+                                MeasureTokenizedChunks(chunksHandle);
+                            int effectiveIncoming = Math.Max(exactTotalTokens, exactTotalPositions);
+                            if (pastTokens + effectiveIncoming + requiredReserve > maxContextLimit)
+                            {
+                                throw new ContextOverflowException(
+                                    sessionId,
+                                    pastTokens,
+                                    effectiveIncoming,
+                                    requiredReserve,
+                                    (int)maxContextLimit);
+                            }
+
+                            AssertVisionSafetyAndHeadroom(
+                                sessionId,
+                                repoId,
+                                activeConfig,
+                                bitmapPtrs.Length,
+                                dimensionsSummary,
+                                exactTotalTokens,
+                                exactTotalPositions,
+                                exactVisionTokens,
+                                maxSingleImageTokens);
+
+                            int evalResult;
+                            int newPos;
+                            try
+                            {
+                                evalResult = MtmdNative.mtmd_helper_eval_chunks(
+                                    mtmdCtxHandle, ctxHandle, chunksHandle, pastTokens, 0, maxBatchSize, true, out newPos);
+                            }
+                            catch (SEHException seh)
+                            {
+                                contextInvalidated = true;
+                                await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                                throw CreateNativeFaultException(sessionId, repoId, "vision evaluation (mtmd_helper_eval_chunks)", seh, isVision: true);
+                            }
+
                             if (evalResult != 0)
                             {
-                                throw new InvalidOperationException($"mtmd_helper_eval_chunks failed: {evalResult}");
+                                contextInvalidated = true;
+                                await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                                throw new GatewayOperationException(
+                                    sessionId,
+                                    GatewayErrorCode.InferenceFailed,
+                                    $"mtmd_helper_eval_chunks failed with code {evalResult}. Session context was released cleanly to protect gateway stability.");
                             }
 
                             currentPos = newPos;
@@ -664,28 +786,26 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
             }
             else
             {
-                unsafe
+                var batch = LlamaNative.llama_batch_init(maxBatchSize, 0, 1);
+                try
                 {
-                    var batch = LlamaNative.llama_batch_init(maxBatchSize, 0, 1);
-                    try
+                    for (int i = 0; i < deltaTokens.Length; i += maxBatchSize)
                     {
-                        int* tokenPtr = (int*)batch.Token;
-                        int* posPtr = (int*)batch.Pos;
-                        int* nSeqIdPtr = (int*)batch.NSeqId;
-                        int** seqIdPtr = (int**)batch.SeqId;
-                        byte* logitsPtr = (byte*)batch.Logits;
-
-                        for (int i = 0; i < deltaTokens.Length; i += maxBatchSize)
+                        if (turnScope.IsTurnCancellationRequested)
                         {
-                            if (turnScope.IsTurnCancellationRequested)
-                            {
-                                cancelledByClient = true;
-                                break;
-                            }
+                            cancelledByClient = true;
+                            break;
+                        }
 
-                            turnCt.ThrowIfCancellationRequested();
-
-                            int evalBatchSize = Math.Min(deltaTokens.Length - i, maxBatchSize);
+                        turnCt.ThrowIfCancellationRequested();
+                        int evalBatchSize = Math.Min(deltaTokens.Length - i, maxBatchSize);
+                        unsafe
+                        {
+                            int* tokenPtr = (int*)batch.Token;
+                            int* posPtr = (int*)batch.Pos;
+                            int* nSeqIdPtr = (int*)batch.NSeqId;
+                            int** seqIdPtr = (int**)batch.SeqId;
+                            byte* logitsPtr = (byte*)batch.Logits;
                             for (int j = 0; j < evalBatchSize; j++)
                             {
                                 tokenPtr[j] = deltaTokens[i + j];
@@ -694,29 +814,41 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                                 seqIdPtr[j][0] = 0;
                                 logitsPtr[j] = (byte)((i + j == deltaTokens.Length - 1) ? 1 : 0);
                             }
-
-                            batch.NTokens = evalBatchSize;
-                            int decodeRes = LlamaNative.llama_decode(ctxHandle, batch);
-                            if (decodeRes != 0)
-                            {
-                                throw new InvalidOperationException(
-                                    $"llama_decode failed on prompt ingestion with code: {decodeRes}");
-                            }
-
-                            currentPos += evalBatchSize;
-                            decodedPromptTokens += evalBatchSize;
                         }
+
+                        batch.NTokens = evalBatchSize;
+                        int decodeRes;
+                        try
+                        {
+                            decodeRes = LlamaNative.llama_decode(ctxHandle, batch);
+                        }
+                        catch (SEHException seh)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw CreateNativeFaultException(sessionId, repoId, "prompt ingestion (llama_decode)", seh, isVision: false);
+                        }
+
+                        if (decodeRes != 0)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw new InvalidOperationException(
+                                $"llama_decode failed on prompt ingestion with code: {decodeRes}");
+                        }
+
+                        currentPos += evalBatchSize;
+                        decodedPromptTokens += evalBatchSize;
                     }
-                    finally
-                    {
-                        LlamaNative.llama_batch_free(batch);
-                    }
+                }
+                finally
+                {
+                    LlamaNative.llama_batch_free(batch);
                 }
             }
 
             promptStopwatch.Stop();
             SyncSessionCounters();
-
             if (cancelledByClient)
             {
                 yield return new SessionTokenDelta(sessionId, string.Empty, IsDone: true, FinishReason: "cancelled");
@@ -732,7 +864,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
             }
 
             _sessionManager.UpdateSessionPerformance(sessionId, promptTps, evalTps: 0.0);
-
             var samplerParams = LlamaNative.llama_sampler_chain_default_params();
             IntPtr samplerChain = LlamaNative.llama_sampler_chain_init(samplerParams);
             try
@@ -760,7 +891,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                 int maxTokensToGenerate = overrideSettings?.MaxTokens is > 0
                     ? (int)Math.Min(overrideSettings.MaxTokens, headroom)
                     : headroom;
-
                 int generatedCount = 0;
                 var utf8Decoder = new BpeStreamDecoder();
                 byte[] tokenPieceBuffer = new byte[64];
@@ -781,7 +911,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                         }
 
                         turnCt.ThrowIfCancellationRequested();
-
                         int newTokenId = LlamaNative.llama_sampler_sample(samplerChain, ctxHandle, -1);
                         LlamaNative.llama_sampler_accept(samplerChain, newTokenId);
                         if (LlamaNative.llama_vocab_is_eog(vocab, newTokenId))
@@ -806,18 +935,31 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                             ((int*)singleTokenBatch.NSeqId)[0] = 1;
                             ((int**)singleTokenBatch.SeqId)[0][0] = 0;
                             ((byte*)singleTokenBatch.Logits)[0] = 1;
-                            singleTokenBatch.NTokens = 1;
-                            int decodeRes = LlamaNative.llama_decode(ctxHandle, singleTokenBatch);
-                            if (decodeRes != 0)
-                            {
-                                throw new InvalidOperationException($"llama_decode failed: {decodeRes}");
-                            }
+                        }
+
+                        singleTokenBatch.NTokens = 1;
+                        int decodeRes;
+                        try
+                        {
+                            decodeRes = LlamaNative.llama_decode(ctxHandle, singleTokenBatch);
+                        }
+                        catch (SEHException seh)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw CreateNativeFaultException(sessionId, repoId, "token generation (llama_decode)", seh, isVision: false);
+                        }
+
+                        if (decodeRes != 0)
+                        {
+                            contextInvalidated = true;
+                            await _sessionManager.InvalidateContextAsync(sessionId, CancellationToken.None);
+                            throw new InvalidOperationException($"llama_decode failed: {decodeRes}");
                         }
 
                         currentPos++;
                         generatedTokens.Add(newTokenId);
                         generatedCount++;
-
                         int nPieces = LlamaNative.llama_token_to_piece(
                             vocab, newTokenId, tokenPieceBuffer, tokenPieceBuffer.Length,
                             lstrip: 0, special: false);
@@ -874,7 +1016,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                 }
 
                 _sessionManager.UpdateSessionPerformance(sessionId, finalPromptTps, finalEvalTps);
-
                 utf8Decoder.Flush(chunk => pendingChunks.Enqueue(chunk));
                 while (pendingChunks.TryDequeue(out var finalChunk))
                 {
@@ -898,7 +1039,6 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
                     : loopDetected
                         ? "repetition_loop"
                         : (!hitEog && generatedCount >= maxTokensToGenerate ? "length" : "stop");
-
                 if (string.Equals(finishReason, "length", StringComparison.Ordinal))
                 {
                     string limitSource = overrideSettings?.MaxTokens is > 0 && overrideSettings.MaxTokens < headroom
@@ -922,6 +1062,174 @@ public class LlamaInference : IInferenceEngine, IDetailedInferenceEngine, IDispo
         {
             SyncSessionCounters();
         }
+    }
+
+    private static string DescribeBitmapDimensions(IntPtr[] bitmapPtrs)
+    {
+        if (bitmapPtrs.Length == 0)
+        {
+            return "none";
+        }
+
+        var parts = new string[bitmapPtrs.Length];
+        for (int i = 0; i < bitmapPtrs.Length; i++)
+        {
+            uint nx = MtmdNative.mtmd_bitmap_get_nx(bitmapPtrs[i]);
+            uint ny = MtmdNative.mtmd_bitmap_get_ny(bitmapPtrs[i]);
+            parts[i] = $"{nx}x{ny}";
+        }
+
+        return string.Join(", ", parts);
+    }
+
+    private static (int TotalTokens, int TotalPositions, int TotalVisionTokens, int MaxSingleImageTokens) MeasureTokenizedChunks(
+        MtmdNative.MtmdInputChunksHandle chunksHandle)
+    {
+        IntPtr rawChunks = chunksHandle.DangerousGetHandle();
+        nuint chunkCount = MtmdNative.mtmd_input_chunks_size(rawChunks);
+        int totalTokens = 0;
+        int totalPositions = 0;
+        int totalVisionTokens = 0;
+        int maxSingleImageTokens = 0;
+
+        for (nuint i = 0; i < chunkCount; i++)
+        {
+            IntPtr chunk = MtmdNative.mtmd_input_chunks_get(rawChunks, i);
+            if (chunk == IntPtr.Zero)
+            {
+                continue;
+            }
+
+            int tokens = (int)MtmdNative.mtmd_input_chunk_get_n_tokens(chunk);
+            int pos = MtmdNative.mtmd_input_chunk_get_n_pos(chunk);
+            totalTokens += tokens > 0 ? tokens : pos;
+            totalPositions += pos > 0 ? pos : tokens;
+
+            IntPtr imageTokensPtr = MtmdNative.mtmd_input_chunk_get_tokens_image(chunk);
+            if (imageTokensPtr != IntPtr.Zero)
+            {
+                int imgTok = (int)MtmdNative.mtmd_image_tokens_get_n_tokens(imageTokensPtr);
+                int imgPos = MtmdNative.mtmd_image_tokens_get_n_pos(imageTokensPtr);
+                int actualImageTokens = imgTok > 0 ? imgTok : (tokens > 0 ? tokens : imgPos);
+                totalVisionTokens += actualImageTokens;
+                if (actualImageTokens > maxSingleImageTokens)
+                {
+                    maxSingleImageTokens = actualImageTokens;
+                }
+            }
+        }
+
+        return (totalTokens, totalPositions, totalVisionTokens, maxSingleImageTokens);
+    }
+
+    private void AssertVisionSafetyAndHeadroom(
+        string sessionId,
+        string repoId,
+        ModelSettings? activeConfig,
+        int imageCount,
+        string dimensionsSummary,
+        int totalTokens,
+        int totalPositions,
+        int visionTokenCount,
+        int maxSingleImageTokens)
+    {
+        HardwareMetricsDto? hw = null;
+        try
+        {
+            hw = _hardwareTelemetryProvider?.CaptureMetrics();
+        }
+        catch
+        {
+        }
+
+        string vramDiag = ResourceHeadroomEvaluator.FormatVramDiagnostic(hw);
+        _logger.LogInformation(
+            "Vision pre-flight for session {SessionId} on '{RepoId}': {ImageCount} image(s) [{Dimensions}], " +
+            "{VisionTokens} vision tokens (max single={MaxSingleTokens}, total tokens={TotalTokens}, mrope pos={TotalPositions}), {VramDiag}.",
+            sessionId,
+            repoId,
+            imageCount,
+            dimensionsSummary,
+            visionTokenCount,
+            maxSingleImageTokens,
+            totalTokens,
+            totalPositions,
+            vramDiag);
+
+        if (!_resourceGuardSettings.EnableVramPreFlightGuard)
+        {
+            return;
+        }
+
+        if (_resourceGuardSettings.MaxVisionTokensPerImage > 0
+            && maxSingleImageTokens > _resourceGuardSettings.MaxVisionTokensPerImage)
+        {
+            string capMessage =
+                $"Image [{dimensionsSummary}] produces {maxSingleImageTokens} vision tokens on '{repoId}', " +
+                $"exceeding the safe native vision encoder ceiling ({_resourceGuardSettings.MaxVisionTokensPerImage} tokens). " +
+                $"Context was NOT modified. {vramDiag}. " +
+                "Lower image resolution or switch Image Quality from Original to Balanced/Compact on the client, " +
+                "or raise InstantAIGate:ResourceGuard:MaxVisionTokensPerImage on the server.";
+            _logger.LogWarning("Pre-flight vision token ceiling rejected turn in session {SessionId}: {Message}", sessionId, capMessage);
+            throw new GatewayOperationException(sessionId, GatewayErrorCode.InsufficientVram, capMessage);
+        }
+
+        if (activeConfig is null || activeConfig.GpuLayerCount <= 0 || hw is null || hw.VramTotalBytes <= 0 || hw.VramUsedBytes <= 0)
+        {
+            return;
+        }
+
+        long availableBytes = Math.Max(0L, hw.VramTotalBytes - hw.VramUsedBytes);
+        long requiredBytes = ResourceHeadroomEvaluator.EstimateRequiredVisionVramBytes(
+            visionTokenCount,
+            _resourceGuardSettings);
+
+        if (availableBytes < requiredBytes)
+        {
+            long freeMb = availableBytes / BytesPerMegabyte;
+            long requiredMb = requiredBytes / BytesPerMegabyte;
+            long totalMb = hw.VramTotalBytes / BytesPerMegabyte;
+            string message =
+                $"Insufficient GPU VRAM for multimodal vision evaluation on '{repoId}' " +
+                $"([{dimensionsSummary}], {visionTokenCount} vision tokens require ~{requiredMb} MB free, but only {freeMb} MB of {totalMb} MB is free). " +
+                "Context was NOT modified. Lower image resolution / switch to Compact preset on the client, " +
+                "or reduce ContextSize / offload embeddings to CPU on the server.";
+            _logger.LogWarning("Pre-flight VRAM guard rejected vision turn in session {SessionId}: {Message}", sessionId, message);
+            throw new GatewayOperationException(sessionId, GatewayErrorCode.InsufficientVram, message);
+        }
+    }
+
+    private GatewayOperationException CreateNativeFaultException(
+        string? sessionId,
+        string repoId,
+        string stage,
+        SEHException exception,
+        bool isVision)
+    {
+        HardwareMetricsDto? hw = null;
+        try
+        {
+            hw = _hardwareTelemetryProvider?.CaptureMetrics();
+        }
+        catch
+        {
+        }
+
+        string vramDiag = ResourceHeadroomEvaluator.FormatVramDiagnostic(hw);
+        string hint = isVision
+            ? "This typically indicates GPU VRAM exhaustion during vision encoding. Lower image resolution / preset on the client or reduce ContextSize on the server."
+            : "This typically indicates GPU VRAM exhaustion or a native driver reset. The faulted context was released cleanly.";
+
+        string message =
+            $"Native backend fault during {stage} for '{repoId}' (0x{exception.HResult:X8}). {vramDiag}. {hint}";
+
+        _logger.LogError(exception, "Contained native SEHException in session {SessionId}: {Message}", sessionId ?? "none", message);
+
+        return new GatewayOperationException(
+            sessionId,
+            GatewayErrorCode.InsufficientVram,
+            message,
+            exception);
     }
 
     public void Dispose()

@@ -5,14 +5,15 @@ using SkiaSharp;
 
 /// <summary>
 /// SkiaSharp-backed <see cref="IImageContextCompressor"/> fitting raster images into a model's
-/// context token budget and transport payload ceiling while preserving aspect ratio and
-/// zero-mutation semantics.
+/// context token budget, optional live GPU VRAM headroom, and transport payload ceiling while
+/// preserving aspect ratio and zero-mutation semantics.
 /// </summary>
 public sealed class SkiaImageContextCompressor : IImageContextCompressor
 {
     private const string JpegMediaType = "image/jpeg";
     private const int MaxDownscaleIterations = 8;
     private const double SecondaryDownscaleFactor = 0.80;
+    private const double BytesPerMegabyte = 1024.0 * 1024.0;
 
     /// <summary>
     /// High-quality linear mipmap sampling avoids aliasing artifacts during proportional downscaling
@@ -27,7 +28,6 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(request.ImageBytes);
         ArgumentNullException.ThrowIfNull(request.Options);
-
         if (request.ImageBytes.Length == 0)
         {
             throw new ArgumentException("Image payload must not be empty.", nameof(request));
@@ -49,9 +49,16 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
                 "ImageCountInTurn must be at least 1.");
         }
 
+        if (request.AvailableVramBytes is < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(request),
+                request.AvailableVramBytes,
+                "AvailableVramBytes must not be negative.");
+        }
+
         ImageContextCompressionOptions options = request.Options;
         options.Validate();
-
         string mediaType = string.IsNullOrWhiteSpace(request.MediaType)
             ? "application/octet-stream"
             : request.MediaType.Trim();
@@ -59,7 +66,8 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
         int allocatedBudget = ComputePerImageTokenBudget(
             request.ContextWindowTokens,
             request.ImageCountInTurn,
-            options);
+            options,
+            request.AvailableVramBytes);
 
         if (options.Mode == ImageCompressionMode.None)
         {
@@ -67,7 +75,6 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
             int estimated = headerW > 0 && headerH > 0
                 ? EstimateVisionTokens(headerW, headerH, options.PatchSize)
                 : 0;
-
             return new ImageContextCompressionResult(
                 Data: request.ImageBytes,
                 MediaType: mediaType,
@@ -94,11 +101,9 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
         int origWidth = sourceBitmap.Width;
         int origHeight = sourceBitmap.Height;
         int origTokens = EstimateVisionTokens(origWidth, origHeight, options.PatchSize);
-
         bool fitsTokens = origTokens <= allocatedBudget;
         bool fitsDimension = Math.Max(origWidth, origHeight) <= options.MaxDimensionPx;
         bool fitsPayload = request.ImageBytes.Length <= options.MaxPayloadBytes;
-
         if (fitsTokens && fitsDimension && fitsPayload)
         {
             return new ImageContextCompressionResult(
@@ -147,13 +152,11 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
 
                 using SKImage image = SKImage.FromBitmap(workingBitmap);
                 int quality = options.InitialJpegQuality;
-
                 while (true)
                 {
                     using SKData encoded = image.Encode(SKEncodedImageFormat.Jpeg, quality)
                         ?? throw new InvalidOperationException(
                             $"SkiaSharp failed to encode JPEG at quality {quality}.");
-
                     if (bestBytes is null || encoded.Size < bestBytes.Length)
                     {
                         bestBytes = encoded.ToArray();
@@ -208,7 +211,6 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
                 targetHeight,
                 SecondaryDownscaleFactor,
                 options.MinDimensionPx);
-
             if (nextW == targetWidth && nextH == targetHeight)
             {
                 break;
@@ -220,7 +222,6 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
 
         byte[] fallbackBytes = bestBytes
             ?? throw new InvalidOperationException("Image compression failed to produce an encoded JPEG payload.");
-
         return new ImageContextCompressionResult(
             Data: fallbackBytes,
             MediaType: JpegMediaType,
@@ -259,7 +260,7 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
 
     /// <summary>
     /// Computes the per-image token budget by splitting the configured context fraction evenly
-    /// across all attachments in the current turn.
+    /// across all attachments in the current turn and applying <see cref="ImageContextCompressionOptions.MaxTokenBudgetPerImage"/>.
     /// </summary>
     /// <param name="contextWindowTokens">Active model context window ceiling.</param>
     /// <param name="imageCountInTurn">Number of images attached to the turn.</param>
@@ -268,11 +269,49 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
     public static int ComputePerImageTokenBudget(
         int contextWindowTokens,
         int imageCountInTurn,
-        ImageContextCompressionOptions options)
+        ImageContextCompressionOptions options) =>
+        ComputePerImageTokenBudget(contextWindowTokens, imageCountInTurn, options, availableVramBytes: null);
+
+    /// <summary>
+    /// Computes the per-image token budget constrained by the context window fraction, optional
+    /// <see cref="ImageContextCompressionOptions.MaxTokenBudgetPerImage"/> ceiling, and optional
+    /// live free GPU VRAM headroom.
+    /// </summary>
+    /// <param name="contextWindowTokens">Active model context window ceiling.</param>
+    /// <param name="imageCountInTurn">Number of images attached to the turn.</param>
+    /// <param name="options">Validated compression options.</param>
+    /// <param name="availableVramBytes">Optional live free GPU VRAM in bytes from gateway telemetry.</param>
+    /// <returns>Per-image token budget.</returns>
+    public static int ComputePerImageTokenBudget(
+        int contextWindowTokens,
+        int imageCountInTurn,
+        ImageContextCompressionOptions options,
+        long? availableVramBytes)
     {
+        ArgumentNullException.ThrowIfNull(options);
+        int safeCount = Math.Max(1, imageCountInTurn);
         int totalBudget = Math.Max(1, (int)Math.Floor(contextWindowTokens * options.MaxContextFraction));
-        int rawPerImage = Math.Max(1, totalBudget / Math.Max(1, imageCountInTurn));
-        int safeFloor = Math.Min(options.MinTokenBudgetPerImage, Math.Max(1, contextWindowTokens / Math.Max(1, imageCountInTurn)));
+        int rawPerImage = Math.Max(1, totalBudget / safeCount);
+        if (options.MaxTokenBudgetPerImage is int maxCap)
+        {
+            rawPerImage = Math.Min(rawPerImage, maxCap);
+        }
+
+        if (availableVramBytes is long freeVram && options.VisionVramMbPer1000Tokens > 0)
+        {
+            double freeVramMb = Math.Max(0L, freeVram) / BytesPerMegabyte;
+            double usableVramMb = Math.Max(0.0, freeVramMb - options.MinFreeVramMbForVision);
+            int totalVramTokens = (int)Math.Floor((usableVramMb / options.VisionVramMbPer1000Tokens) * 1000.0);
+            int vramPerImage = Math.Max(1, totalVramTokens / safeCount);
+            rawPerImage = Math.Min(rawPerImage, vramPerImage);
+        }
+
+        int safeFloor = Math.Min(options.MinTokenBudgetPerImage, Math.Max(1, contextWindowTokens / safeCount));
+        if (options.MaxTokenBudgetPerImage is int capFloor)
+        {
+            safeFloor = Math.Min(safeFloor, capFloor);
+        }
+
         return Math.Max(safeFloor, rawPerImage);
     }
 
@@ -301,8 +340,8 @@ public sealed class SkiaImageContextCompressor : IImageContextCompressor
         // Compensate for Ceiling(dimension / PatchSize) rounding so final estimated tokens stay within budget.
         int safetySteps = 0;
         while (EstimateVisionTokens(targetW, targetH, options.PatchSize) > allocatedBudget
-               && Math.Max(targetW, targetH) > options.MinDimensionPx
-               && safetySteps++ < 16)
+            && Math.Max(targetW, targetH) > options.MinDimensionPx
+            && safetySteps++ < 16)
         {
             scale *= 0.94;
             (int candidateW, int candidateH) = ScaleKeepingAspect(origWidth, origHeight, scale);

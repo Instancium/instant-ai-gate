@@ -19,7 +19,7 @@ using System.Collections.Generic;
 ///   <item>If any probe reports <c>IsGpuPresent == true</c>, the result is GPU-present.</item>
 ///   <item><c>TotalBytes</c> is the maximum across probes (Vulkan usually wins on Linux+NVIDIA).</item>
 ///   <item><c>UsedBytes</c> and <c>ProcessUsedBytes</c> are taken from the first probe that reports them non-zero
-///       (DXGI/PDH on Windows, sysfs fdinfo on Linux).</item>
+///       (DXGI/PDH on Windows, sysfs fdinfo on Linux), never overwritten by a zero-reporting probe.</item>
 ///   <item><c>ProviderName</c> is the name of the probe that supplied the total capacity.</item>
 /// </list>
 /// </remarks>
@@ -36,7 +36,11 @@ public sealed class CompositeVramProbe : IVramProbe
 
     public VramProbeResult Probe()
     {
-        VramProbeResult best = VramProbeResult.Unavailable;
+        bool isGpuPresent = false;
+        long totalBytes = 0;
+        long usedBytes = 0;
+        long processUsedBytes = 0;
+        string providerName = VramProbeResult.FallbackProviderName;
 
         foreach (IVramProbe probe in _probes)
         {
@@ -53,13 +57,22 @@ public sealed class CompositeVramProbe : IVramProbe
                     continue;
                 }
 
-                if (!best.IsGpuPresent || current.TotalBytes > best.TotalBytes)
+                isGpuPresent = true;
+
+                if (current.TotalBytes > totalBytes)
                 {
-                    best = current;
+                    totalBytes = current.TotalBytes;
+                    providerName = current.ProviderName;
                 }
-                else if (current.TotalBytes == best.TotalBytes && current.UsedBytes > best.UsedBytes)
+
+                if (usedBytes == 0 && current.UsedBytes > 0)
                 {
-                    best = current;
+                    usedBytes = current.UsedBytes;
+                }
+
+                if (processUsedBytes == 0 && current.ProcessUsedBytes > 0)
+                {
+                    processUsedBytes = current.ProcessUsedBytes;
                 }
             }
             catch (Exception ex)
@@ -68,6 +81,8 @@ public sealed class CompositeVramProbe : IVramProbe
             }
         }
 
-        return best;
+        return isGpuPresent
+            ? new VramProbeResult(totalBytes, usedBytes, processUsedBytes, providerName, true)
+            : VramProbeResult.Unavailable;
     }
 }

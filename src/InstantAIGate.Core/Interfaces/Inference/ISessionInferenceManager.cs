@@ -21,6 +21,18 @@ public interface ISessionInferenceManager
     Task<InferenceContext> GetOrCreateContextAsync(string sessionId, CancellationToken ct = default);
 
     /// <summary>
+    /// Destroys and detaches the active native context of <paramref name="sessionId"/> without
+    /// returning it to the context pool (<c>SuppressPool = true</c>) and resets the session's
+    /// tracked KV-cache counters to zero.
+    /// WHY: called inside a turn that already holds <c>ExecutionGate</c> after a fatal native
+    /// exception (such as <c>SEHException</c> or corrupted decode state) so a poisoned native handle
+    /// is never recycled into the pool and never wedges the gateway process.
+    /// </summary>
+    /// <param name="sessionId">The active session identifier whose native context faulted.</param>
+    /// <param name="ct">Cancellation token.</param>
+    Task InvalidateContextAsync(string sessionId, CancellationToken ct = default) => Task.CompletedTask;
+
+    /// <summary>
     /// Registers a per-turn cancellation scope for an active session, linked with the supplied
     /// external cancellation token (such as SignalR <c>ConnectionAborted</c>).
     /// WHY: enables <see cref="CancelActiveGeneration"/> to signal graceful turn termination without
@@ -45,19 +57,6 @@ public interface ISessionInferenceManager
     bool CancelActiveGeneration(string sessionId);
 
     /// <summary>
-    /// KV-CACHE MANAGEMENT ARCHITECTURAL SUMMARY:
-    /// -------------------------------------------------------------------------------------------------------------------------
-    /// Mechanism        | FlashAttention / GPU-Offload | Data Integrity Guarantee | Runtime Application Strategy
-    /// -------------------------------------------------------------------------------------------------------------------------
-    /// Rollback         | Fully Supported Hardware     | 100% Deterministic       | Canonical primitive for KV-checkpointing,
-    /// (seq_rm p0..-1)  | (Zero-Mutation / Invariant)  | (Prefix stays pinned)    | multi-turn resets, and Map-Reduce chunks.
-    /// -------------------------------------------------------------------------------------------------------------------------
-    /// Shift            | NOT Supported                | Conditional / Guarded    | CPU / Plain KV-cache only. Throws
-    /// (seq_rm+seq_add) | (llama_memory_can_shift=0)   | (Physical data stays)    | NotSupportedException on GPU/FA configurations.
-    /// -------------------------------------------------------------------------------------------------------------------------
-    /// PrefixTree Pool  | Fully Compatible             | Isolated Slots           | Radix-tree caching for shared system prompts
-    ///                  |                              |                          | across concurrent sessions (zero-copy clone).
-    /// -------------------------------------------------------------------------------------------------------------------------
     /// Rollbacks context memory to the specified position by removing the KV-cache suffix [targetTokenPosition, PastTokens).
     /// Guarantees prefix immutability under both CPU and GPU/FlashAttention execution modes.
     /// </summary>
@@ -69,13 +68,7 @@ public interface ISessionInferenceManager
 
     /// <summary>
     /// Evicts an intermediate KV memory range and shifts the remaining suffix backward.
-    /// <para>
-    /// <b>PHYSICS NOTICE &amp; FAIL-SAFE GUARD:</b> When FlashAttention is enabled or GPU offloading is active,
-    /// <c>llama.cpp</c> utilizes a unified flat KV buffer where physical memory cells cannot be shifted (<c>can_shift == false</c>).
-    /// Invoking shift under these profiles silently corrupts the context or invalidates the cache.
-    /// This method enforces a pre-flight guard check via <see cref="IBackendFacade.CanShiftContextMemory"/> and will throw
-    /// <see cref="NotSupportedException"/> if hardware shift is unsupported. Callers must fall back to rollback and re-decode.
-    /// </para>
+    /// Throws <see cref="NotSupportedException"/> if hardware shift is unsupported.
     /// </summary>
     /// <param name="sessionId">The unique stateful session identifier.</param>
     /// <param name="startPos">The starting token offset of the range to remove.</param>

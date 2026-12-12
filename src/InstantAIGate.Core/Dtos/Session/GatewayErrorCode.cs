@@ -64,5 +64,11 @@ public enum GatewayErrorCode
     /// Referenced Claim-Check attachment identifier does not exist, was already consumed,
     /// or exceeded its RAM-only TTL before inference started.
     /// </summary>
-    AttachmentNotFound = 10
+    AttachmentNotFound = 10,
+
+    /// <summary>
+    /// Available GPU VRAM is insufficient to allocate a native context or execute a multimodal
+    /// vision evaluation safely. The server refuses the operation without mutating client context.
+    /// </summary>
+    InsufficientVram = 11
 }

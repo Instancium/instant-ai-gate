@@ -7,6 +7,7 @@ using InstantAIGate.Core.Dtos.Status;
 using InstantAIGate.Core.Exceptions;
 using InstantAIGate.Core.Interfaces.Inference;
 using InstantAIGate.Core.Interfaces.Infrastructure;
+using InstantAIGate.Core.Services.Infrastructure;
 using InstantAIGate.Server.Configuration;
 using InstantAIGate.Server.Services.Attachments;
 using InstantAIGate.Server.Services.Workers;
@@ -29,7 +30,6 @@ using System.Threading.Tasks;
 public class GatewayHub : Hub<IGatewayHubClient>
 {
     public const string AdminGroupName = "GatewayAdminGroup";
-
     private readonly ISessionInferenceManager _sessionManager;
     private readonly IInferenceEngine _inferenceEngine;
     private readonly IModelManager _modelManager;
@@ -42,6 +42,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
     private readonly IHardwareTelemetryProvider _hardwareTelemetryProvider;
     private readonly IEmbeddingModelResolver _embeddingResolver;
     private readonly HardwareProfilePolicy _profilePolicy;
+    private readonly ResourceGuardSettings _resourceGuardSettings;
     private readonly ILogger<GatewayHub> _logger;
     private readonly IAttachmentContentResolver? _attachmentResolver;
 
@@ -59,7 +60,8 @@ public class GatewayHub : Hub<IGatewayHubClient>
         IEmbeddingModelResolver embeddingResolver,
         HardwareProfilePolicy profilePolicy,
         ILogger<GatewayHub> logger,
-        IAttachmentContentResolver? attachmentResolver = null)
+        IAttachmentContentResolver? attachmentResolver = null,
+        IOptions<ResourceGuardSettings>? resourceGuardOptions = null)
     {
         _sessionManager = sessionManager;
         _inferenceEngine = inferenceEngine;
@@ -75,6 +77,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         _profilePolicy = profilePolicy ?? throw new ArgumentNullException(nameof(profilePolicy));
         _logger = logger;
         _attachmentResolver = attachmentResolver;
+        _resourceGuardSettings = resourceGuardOptions?.Value ?? new ResourceGuardSettings();
     }
 
     [Authorize(Policy = "GatewayUser")]
@@ -146,7 +149,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
     }
 
     #region Connection Lifecycle
-
     public override async Task OnConnectedAsync()
     {
         try
@@ -163,7 +165,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
         {
             await Groups.AddToGroupAsync(Context.ConnectionId, AdminGroupName);
             _logger.LogInformation("Admin connection {ConnectionId} added to {Group}", Context.ConnectionId, AdminGroupName);
-
             try
             {
                 var metrics = _modelManager.GetMetrics();
@@ -187,11 +188,9 @@ public class GatewayHub : Hub<IGatewayHubClient>
             Context.ConnectionId);
         await base.OnDisconnectedAsync(exception);
     }
-
     #endregion
 
     #region Data Plane (GatewayUser)
-
     [Authorize(Policy = "GatewayUser")]
     public async Task JoinSession(string sessionId, string repoId)
     {
@@ -255,7 +254,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
             var request = new SessionStartRequest(sessionId, repoId);
             await _sessionManager.CreateSessionAsync(request, Context.ConnectionId, Context.ConnectionAborted);
-
             _logger.LogInformation(
                 "Client {ConnectionId} joined session {SessionId} for repo {RepoId}",
                 Context.ConnectionId, sessionId, repoId);
@@ -308,7 +306,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
         try
         {
             ChatMessage resolvedMessage = ResolveAttachmentRefs(sessionId, deltaMessage);
-
             if (_inferenceEngine is IDetailedInferenceEngine detailedEngine)
             {
                 bool terminalEmitted = false;
@@ -496,10 +493,15 @@ public class GatewayHub : Hub<IGatewayHubClient>
         return Task.FromResult(_sessionManager.GetPastTokensCount(sessionId));
     }
 
+    [Authorize(Policy = "GatewayUser")]
+    public Task<GatewayResourceHeadroom> GetResourceHeadroomAsync()
+    {
+        HardwareMetricsDto hardware = _hardwareTelemetryProvider.CaptureMetrics();
+        return Task.FromResult(ResourceHeadroomEvaluator.Evaluate(hardware, _resourceGuardSettings));
+    }
     #endregion
 
     #region User Observability & Gateway Status
-
     [Authorize(Policy = "GatewayUser")]
     public Task<GatewayStatusDetails> GetGatewayStatus()
     {
@@ -573,11 +575,9 @@ public class GatewayHub : Hub<IGatewayHubClient>
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
         _logger.LogDebug("Connection {ConnectionId} unsubscribed from {GroupName}", Context.ConnectionId, groupName);
     }
-
     #endregion
 
     #region Control Plane (GatewayAdmin)
-
     [Authorize(Policy = "GatewayAdmin")]
     public async Task PurgeIdleContextsAsync(string repoId)
     {
@@ -612,7 +612,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profile);
         bool visionSupport = targetModel?.RequiresVisionProjector ?? false;
         bool embeddingsEnabled = hwProfile.Embeddings || isEmbedding;
-
         var settings = new ModelSettings
         {
             RepoId = repoId,
@@ -629,9 +628,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
             UseMemoryLock = hwProfile.UseMemoryLock,
             MaxContexts = hwProfile.MaxContexts
         };
-
         _stateManager.SetLoading(repoId, $"Loading model '{repoId}'");
-
         try
         {
             await _modelManager.LoadModelAsync(settings, Context.ConnectionAborted);
@@ -658,7 +655,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
         var config = BuildModelSettings(targetModel, profile);
         _stateManager.SetLoading(repoId, $"Swapping to model '{repoId}'");
-
         try
         {
             await _modelManager.SwapModelAsync(config, Context.ConnectionAborted);
@@ -725,11 +721,9 @@ public class GatewayHub : Hub<IGatewayHubClient>
         _queueManager.UpdateQueueLimit(limit);
         return Task.CompletedTask;
     }
-
     #endregion
 
     #region Helpers
-
     private ChatMessage ResolveAttachmentRefs(string sessionId, ChatMessage message)
     {
         if (_attachmentResolver is not null)
@@ -783,7 +777,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
         bool isEmbedding = HardwareProfilePolicy.IsEmbeddingModel(targetModel.Id, targetModel.Architecture);
         string profileName = _profilePolicy.ResolveProfileName(profile, isEmbedding);
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profileName);
-
         return new ModelSettings
         {
             RepoId = targetModel.Id,
@@ -801,6 +794,5 @@ public class GatewayHub : Hub<IGatewayHubClient>
             MaxContexts = hwProfile.MaxContexts
         };
     }
-
     #endregion
 }

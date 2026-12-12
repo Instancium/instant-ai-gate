@@ -125,7 +125,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     public Task CreateSessionAsync(SessionStartRequest request, string? connectionId, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-
         if (_sessions.TryGetValue(request.SessionId, out var existingSession))
         {
             lock (existingSession.LockObj)
@@ -334,7 +333,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
-
         if (!_sessions.TryGetValue(sessionId, out var session))
         {
             throw new KeyNotFoundException($"Session '{sessionId}' is not active.");
@@ -426,6 +424,56 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         finally
         {
             session.ContextInitGate.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task InvalidateContextAsync(string sessionId, CancellationToken ct = default)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(sessionId))
+        {
+            return;
+        }
+
+        if (!_sessions.TryGetValue(sessionId, out var session))
+        {
+            return;
+        }
+
+        // WHY ContextInitGate INSTEAD OF ExecutionGate: called by LlamaInference while the caller
+        // already owns ExecutionGate during native fault recovery, preventing re-entrant deadlocks.
+        await session.ContextInitGate.WaitAsync(ct);
+        InferenceContext? poisoned;
+        try
+        {
+            lock (session.LockObj)
+            {
+                poisoned = session.ActiveContext;
+                session.ActiveContext = null;
+                session.PastTokens = 0;
+                session.TokenSequence.Clear();
+                session.Touch(_timeProvider.GetUtcNow());
+            }
+        }
+        finally
+        {
+            session.ContextInitGate.Release();
+        }
+
+        if (poisoned is not null)
+        {
+            _logger.LogWarning(
+                "Destroying faulted native context for session {SessionId} (SuppressPool=true) to protect gateway stability.",
+                sessionId);
+            poisoned.SuppressPool = true;
+            try
+            {
+                poisoned.Dispose();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error while disposing faulted native context for session {SessionId}.", sessionId);
+            }
         }
     }
 
@@ -683,7 +731,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     {
         private readonly SemaphoreSlim _gate;
         private bool _disposed;
-
         public Releaser(SemaphoreSlim gate) => _gate = gate;
 
         public void Dispose()
