@@ -58,5 +58,11 @@ public enum GatewayErrorCode
     /// <summary>
     /// Session lifecycle or KV-cache state mutation failed outside the more specific categories.
     /// </summary>
-    SessionMutationFailed = 9
+    SessionMutationFailed = 9,
+
+    /// <summary>
+    /// Referenced Claim-Check attachment identifier does not exist, was already consumed,
+    /// or exceeded its RAM-only TTL before inference started.
+    /// </summary>
+    AttachmentNotFound = 10
 }

@@ -9,7 +9,7 @@
     <!-- Product identification -->
     <Product>InstantAIGate</Product>
     <Description>
-		**InstantAIGate** is a high-throughput, deterministic AI inference gateway developed by Instancium, an independent R&D laboratory. Engineered on a compiled, cross-platform .NET 10 architecture with direct native memory bindings, it establishes Architectural Autonomy and Vendor Independence by allowing teams to deploy production-grade AI solutions within a controlled data perimeter.
+		**InstantAIGate** is a high-throughput, deterministic AI inference gateway developed by Instancium, an independent R&amp;D laboratory. Engineered on a compiled, cross-platform .NET 10 architecture with direct native memory bindings, it establishes Architectural Autonomy and Vendor Independence by allowing teams to deploy production-grade AI solutions within a controlled data perimeter.
 	</Description>
 
     <!-- Project, repository, and release links -->

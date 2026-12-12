@@ -8,6 +8,7 @@ using InstantAIGate.Core.Exceptions;
 using InstantAIGate.Core.Interfaces.Inference;
 using InstantAIGate.Core.Interfaces.Infrastructure;
 using InstantAIGate.Server.Configuration;
+using InstantAIGate.Server.Services.Attachments;
 using InstantAIGate.Server.Services.Workers;
 using InstantAIGate.SSR.Contracts;
 using InstantAIGate.SSR.Dtos;
@@ -28,6 +29,7 @@ using System.Threading.Tasks;
 public class GatewayHub : Hub<IGatewayHubClient>
 {
     public const string AdminGroupName = "GatewayAdminGroup";
+
     private readonly ISessionInferenceManager _sessionManager;
     private readonly IInferenceEngine _inferenceEngine;
     private readonly IModelManager _modelManager;
@@ -41,6 +43,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
     private readonly IEmbeddingModelResolver _embeddingResolver;
     private readonly HardwareProfilePolicy _profilePolicy;
     private readonly ILogger<GatewayHub> _logger;
+    private readonly IAttachmentContentResolver? _attachmentResolver;
 
     public GatewayHub(
         ISessionInferenceManager sessionManager,
@@ -55,7 +58,8 @@ public class GatewayHub : Hub<IGatewayHubClient>
         IHardwareTelemetryProvider hardwareTelemetryProvider,
         IEmbeddingModelResolver embeddingResolver,
         HardwareProfilePolicy profilePolicy,
-        ILogger<GatewayHub> logger)
+        ILogger<GatewayHub> logger,
+        IAttachmentContentResolver? attachmentResolver = null)
     {
         _sessionManager = sessionManager;
         _inferenceEngine = inferenceEngine;
@@ -70,6 +74,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         _embeddingResolver = embeddingResolver ?? throw new ArgumentNullException(nameof(embeddingResolver));
         _profilePolicy = profilePolicy ?? throw new ArgumentNullException(nameof(profilePolicy));
         _logger = logger;
+        _attachmentResolver = attachmentResolver;
     }
 
     [Authorize(Policy = "GatewayUser")]
@@ -158,6 +163,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         {
             await Groups.AddToGroupAsync(Context.ConnectionId, AdminGroupName);
             _logger.LogInformation("Admin connection {ConnectionId} added to {Group}", Context.ConnectionId, AdminGroupName);
+
             try
             {
                 var metrics = _modelManager.GetMetrics();
@@ -249,6 +255,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
             var request = new SessionStartRequest(sessionId, repoId);
             await _sessionManager.CreateSessionAsync(request, Context.ConnectionId, Context.ConnectionAborted);
+
             _logger.LogInformation(
                 "Client {ConnectionId} joined session {SessionId} for repo {RepoId}",
                 Context.ConnectionId, sessionId, repoId);
@@ -295,16 +302,18 @@ public class GatewayHub : Hub<IGatewayHubClient>
                 Context.ConnectionId, sessionId);
             throw new HubException(
                 "ImageFileContent is not permitted on the remote plane. " +
-                "Use ImageBase64Content or ImageUrlContent instead.");
+                "Use AttachmentRefContent, ImageBase64Content, or ImageUrlContent instead.");
         }
 
         try
         {
+            ChatMessage resolvedMessage = ResolveAttachmentRefs(sessionId, deltaMessage);
+
             if (_inferenceEngine is IDetailedInferenceEngine detailedEngine)
             {
                 bool terminalEmitted = false;
                 await foreach (var delta in detailedEngine.StreamDeltaEventsAsync(
-                    sessionId, deltaMessage, overrideSettings: null, Context.ConnectionAborted))
+                    sessionId, resolvedMessage, overrideSettings: null, Context.ConnectionAborted))
                 {
                     if (delta.IsDone)
                     {
@@ -323,7 +332,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
             else
             {
                 await foreach (var token in _inferenceEngine.StreamDeltaGenerationAsync(
-                    sessionId, deltaMessage, overrideSettings: null, Context.ConnectionAborted))
+                    sessionId, resolvedMessage, overrideSettings: null, Context.ConnectionAborted))
                 {
                     await Clients.Caller.ReceiveTokenDelta(new SessionTokenDelta(sessionId, token));
                 }
@@ -336,6 +345,19 @@ public class GatewayHub : Hub<IGatewayHubClient>
         {
             _logger.LogWarning(ex, "Context overflow in session {SessionId}", ex.SessionId);
             await Clients.Caller.ReceiveContextOverflow(ContextOverflowReport.FromException(ex));
+        }
+        catch (GatewayOperationException ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Operational error ({ErrorCode}) in session {SessionId}: {Message}",
+                ex.ErrorCode,
+                ex.SessionId ?? sessionId,
+                ex.Message);
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                ex.SessionId ?? sessionId,
+                ex.ErrorCode,
+                ex.Message));
         }
         catch (OperationCanceledException) when (Context.ConnectionAborted.IsCancellationRequested)
         {
@@ -420,16 +442,17 @@ public class GatewayHub : Hub<IGatewayHubClient>
                 Context.ConnectionId, sessionId);
             throw new HubException(
                 "ImageFileContent is not permitted on the remote plane. " +
-                "Use ImageBase64Content or ImageUrlContent instead.");
+                "Use AttachmentRefContent, ImageBase64Content, or ImageUrlContent instead.");
         }
 
         try
         {
             ArgumentNullException.ThrowIfNull(messages);
-            await _inferenceEngine.DecodeMessagesAsync(sessionId, messages, Context.ConnectionAborted);
+            IReadOnlyList<ChatMessage> resolvedMessages = ResolveAttachmentRefs(sessionId, messages);
+            await _inferenceEngine.DecodeMessagesAsync(sessionId, resolvedMessages, Context.ConnectionAborted);
             _logger.LogDebug(
                 "Decoded {MessageCount} message(s) into KV-cache for session {SessionId}.",
-                messages.Count, sessionId);
+                resolvedMessages.Count, sessionId);
         }
         catch (ContextOverflowException ex)
         {
@@ -439,6 +462,19 @@ public class GatewayHub : Hub<IGatewayHubClient>
                 ex.SessionId,
                 GatewayErrorCode.ContextOverflow,
                 $"Decode error: {ex.Message}"));
+        }
+        catch (GatewayOperationException ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Operational error ({ErrorCode}) during DecodeSessionMessages in session {SessionId}: {Message}",
+                ex.ErrorCode,
+                ex.SessionId ?? sessionId,
+                ex.Message);
+            await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
+                ex.SessionId ?? sessionId,
+                ex.ErrorCode,
+                ex.Message));
         }
         catch (OperationCanceledException) when (Context.ConnectionAborted.IsCancellationRequested)
         {
@@ -576,6 +612,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profile);
         bool visionSupport = targetModel?.RequiresVisionProjector ?? false;
         bool embeddingsEnabled = hwProfile.Embeddings || isEmbedding;
+
         var settings = new ModelSettings
         {
             RepoId = repoId,
@@ -592,7 +629,9 @@ public class GatewayHub : Hub<IGatewayHubClient>
             UseMemoryLock = hwProfile.UseMemoryLock,
             MaxContexts = hwProfile.MaxContexts
         };
+
         _stateManager.SetLoading(repoId, $"Loading model '{repoId}'");
+
         try
         {
             await _modelManager.LoadModelAsync(settings, Context.ConnectionAborted);
@@ -619,6 +658,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
         var config = BuildModelSettings(targetModel, profile);
         _stateManager.SetLoading(repoId, $"Swapping to model '{repoId}'");
+
         try
         {
             await _modelManager.SwapModelAsync(config, Context.ConnectionAborted);
@@ -690,9 +730,46 @@ public class GatewayHub : Hub<IGatewayHubClient>
 
     #region Helpers
 
+    private ChatMessage ResolveAttachmentRefs(string sessionId, ChatMessage message)
+    {
+        if (_attachmentResolver is not null)
+        {
+            return _attachmentResolver.ResolveMessage(sessionId, message);
+        }
+
+        if (message.Parts is not null && message.Parts.Any(p => p is AttachmentRefContent))
+        {
+            throw new GatewayOperationException(
+                sessionId,
+                GatewayErrorCode.AttachmentNotFound,
+                "Attachment resolution is not configured on this gateway hub instance.");
+        }
+
+        return message;
+    }
+
+    private IReadOnlyList<ChatMessage> ResolveAttachmentRefs(string sessionId, IReadOnlyList<ChatMessage> messages)
+    {
+        if (_attachmentResolver is not null)
+        {
+            return _attachmentResolver.ResolveMessages(sessionId, messages);
+        }
+
+        if (messages.Any(m => m?.Parts != null && m.Parts.Any(p => p is AttachmentRefContent)))
+        {
+            throw new GatewayOperationException(
+                sessionId,
+                GatewayErrorCode.AttachmentNotFound,
+                "Attachment resolution is not configured on this gateway hub instance.");
+        }
+
+        return messages;
+    }
+
     private static GatewayErrorCode ClassifyErrorCode(Exception exception, GatewayErrorCode fallbackCode) =>
         exception switch
         {
+            GatewayOperationException operation => operation.ErrorCode,
             KeyNotFoundException => GatewayErrorCode.SessionNotFound,
             QueueFullException => GatewayErrorCode.QueueFull,
             ContextOverflowException => GatewayErrorCode.ContextOverflow,
@@ -706,6 +783,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         bool isEmbedding = HardwareProfilePolicy.IsEmbeddingModel(targetModel.Id, targetModel.Architecture);
         string profileName = _profilePolicy.ResolveProfileName(profile, isEmbedding);
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profileName);
+
         return new ModelSettings
         {
             RepoId = targetModel.Id,

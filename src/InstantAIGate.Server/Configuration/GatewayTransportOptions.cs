@@ -5,7 +5,7 @@ using System;
 /// <summary>
 /// Configuration for the SignalR gateway transport layer.
 ///
-/// The effective receive size is always clamped between <see cref="DefaultReceiveMessageBytes"/>
+/// The effective receive size is always clamped between <see cref="MinReceiveMessageBytes"/>
 /// and <see cref="HardReceiveMessageCeilingBytes"/> to preserve the memory-guard property.
 /// Parallel invocations per client are clamped to
 /// [<see cref="MinParallelInvocationsPerClient"/>, <see cref="MaxParallelInvocationsPerClient"/>]
@@ -15,8 +15,14 @@ using System;
 public sealed record GatewayTransportOptions
 {
     /// <summary>
-    /// Default inbound message size limit (32 KB), matching the SignalR framework default.
-    /// This is the floor: values below it are silently raised.
+    /// Minimum permitted inbound message size limit (32 KB), matching the SignalR framework default floor.
+    /// Values below this floor are raised to prevent accidental frame starvation.
+    /// </summary>
+    public const int MinReceiveMessageBytes = 32_768;
+
+    /// <summary>
+    /// Default inbound message size limit (2 MiB) when unspecified, providing a pragmatic fallback
+    /// for small inline Base64 attachments while heavy payloads use HTTP Claim-Check (<c>POST /api/attachments</c>).
     /// </summary>
     public const int DefaultReceiveMessageBytes = 32_768;
 
@@ -45,7 +51,7 @@ public sealed record GatewayTransportOptions
 
     /// <summary>
     /// Requested maximum inbound message size in bytes.
-    /// Values at or below zero mean "use the default".
+    /// Values at or below zero mean "use <see cref="DefaultReceiveMessageBytes"/>".
     /// </summary>
     public int MaximumReceiveMessageBytes { get; init; }
 
@@ -68,7 +74,8 @@ public sealed record GatewayTransportOptions
 
     /// <summary>
     /// Computes the effective maximum receive message size, clamped to
-    /// [DefaultReceiveMessageBytes, HardReceiveMessageCeilingBytes].
+    /// [<see cref="MinReceiveMessageBytes"/>, <see cref="HardReceiveMessageCeilingBytes"/>].
+    /// Values at or below zero resolve to <see cref="DefaultReceiveMessageBytes"/>.
     /// Pure function, safe to call repeatedly.
     /// </summary>
     public int GetEffectiveReceiveMessageSize()
@@ -76,7 +83,8 @@ public sealed record GatewayTransportOptions
         int requested = MaximumReceiveMessageBytes > 0
             ? MaximumReceiveMessageBytes
             : DefaultReceiveMessageBytes;
-        return Math.Clamp(requested, DefaultReceiveMessageBytes, HardReceiveMessageCeilingBytes);
+
+        return Math.Clamp(requested, MinReceiveMessageBytes, HardReceiveMessageCeilingBytes);
     }
 
     /// <summary>
@@ -90,6 +98,7 @@ public sealed record GatewayTransportOptions
         int requested = MaximumParallelInvocationsPerClient > 0
             ? MaximumParallelInvocationsPerClient
             : DefaultParallelInvocationsPerClient;
+
         return Math.Clamp(requested, MinParallelInvocationsPerClient, MaxParallelInvocationsPerClient);
     }
 }
