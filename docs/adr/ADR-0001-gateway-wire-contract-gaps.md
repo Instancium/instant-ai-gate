@@ -1,14 +1,16 @@
 # ADR-0001: Gateway wire-contract gaps (Wave 1 and Wave 2)
 
-- Status: Implemented. Wave 1 shipped in `1.8.0`; Wave 2 (G1, G2, G3) implemented and shipped in `1.9.0`.
-- Scope: `InstantAIGate.Core` contracts, `InstantAIGate.Native` inference, `InstantAIGate.Server` hub, `InstantAIGate.Client` SDK, `InstantAIGate.Cli`
+- Status: Implemented. Wave 1 shipped in `1.8.0`; Wave 2 (G1, G2, G3) and Claim-Check binary transport implemented in `1.9.0`.
+- Scope: `InstantAIGate.Core` contracts, `InstantAIGate.Native` inference, `InstantAIGate.Server` hub & attachment endpoints, `InstantAIGate.Client` SDK, `InstantAIGate.Client.Imaging`, `InstantAIGate.Cli`
 - Decision owner: Technical Product Owner
 
 ## Context
 
 The SDK release line `1.8.0` (Wave 1) was built strictly on top of the existing Core/Server surface.
 Three real limitations of the published wire contract were identified and deferred to a coordinated
-Server + Core + Client + CLI release (Wave 2, `1.9.0`).
+Server + Core + Client + CLI release (Wave 2, `1.9.0`). During desktop client integration, a fourth
+transport bottleneck was also addressed in `1.9.0`: binary multimodal attachments traversing SignalR
+JSON frames as Base64.
 
 ## Gaps
 
@@ -67,6 +69,29 @@ Server + Core + Client + CLI release (Wave 2, `1.9.0`).
     token growth (`turnEnd > cursor`), synchronizes the ledger via `InvalidateTurns(cursor)` on mid-way
     failure, and rebaselines retained spans before returning `ContextSurgeryMechanism.RollbackRedecode`.
 
+### G4 — Binary Multimodal Payloads Over SignalR JSON Frames (Claim-Check)
+
+- Problem: Sending multimodal images as `ImageBase64Content` inside SignalR JSON frames breaks under
+  the default 32 KB limit and, even when raised, incurs +33% Base64 overhead, LOH pressure, and
+  WebSocket Head-of-Line blocking.
+- Resolution in `1.9.0`:
+  - `Core` adds `AttachmentRefContent(string AttachmentId, string MediaType)` (`type = "attachment_ref"`)
+    alongside `ImageBase64Content` (100% backward compatible), `AttachmentUploadResponse`, and
+    `GatewayErrorCode.AttachmentNotFound = 10`.
+  - `Server` implements a strictly **RAM-only** `InMemoryAttachmentStore` (bounded per-item and
+    aggregate pool bytes, short TTL, single-use consume-on-read, `AttachmentCleanupWorker`, zero disk
+    writes for Incognito / RAM-Only compatibility) and exposes `POST /api/attachments` supporting both
+    raw binary streams and streaming `multipart/form-data` (via `MultipartReader`, bypassing ASP.NET Core
+    disk buffering) protected by `ApiKeyAuthMiddleware` (`GatewayUser`).
+  - `GatewayHub` transparently dereferences `AttachmentRefContent` via `IAttachmentContentResolver` in
+    `SendPromptDelta` and `DecodeSessionMessages`, emitting `GatewayErrorEnvelope(..., AttachmentNotFound, ...)`
+    when an attachment is missing, already consumed, or expired.
+  - `Client` adds `IGatewayAttachmentClient` (`GatewayAttachmentClient`, `PrepareMessageAsync`) with
+    optional `InlineAttachmentThresholdBytes` fallback, plus graduated SDK helpers
+    (`GatewayConnectionPool`, `ScopedModelGatewayConnection`, `GatewayStatusWatcher`,
+    `MeasuredStatelessChatContextStrategy`, `PrefixWarmedSessionGuard`) and the companion
+    `InstantAIGate.Client.Imaging` package (`SkiaImageContextCompressor`).
+
 ## Wave 1 outcome (`1.8.0`)
 
 - Reconnect strictness and post-reconnect token verification via `SessionReconnectGuard`.
@@ -77,10 +102,12 @@ Server + Core + Client + CLI release (Wave 2, `1.9.0`).
 
 ## Wave 2 outcome (`1.9.0`)
 
-- All three deferred wire-contract gaps (G1, G2, G3) are closed across Core, Native, Server, Client,
-  and CLI with full unit, transport-fixture, and real-model integration test coverage.
+- All deferred wire-contract gaps (G1, G2, G3) and binary Claim-Check staging (G4) are closed across
+  Core, Native, Server, Client, Client.Imaging, and CLI with full unit, transport-fixture, and
+  integration test coverage.
 - Both Wave 1 stopgaps (`ConnectionTurnGate` serialization and substring-based session error matching)
   have been removed.
 - Consumers on default GPU / FlashAttention profiles now have full verified `Trim` (`RollbackRedecode`),
-  `Compact`, and `Nuke` support, concurrent multi-session multiplexing on one connection, and graceful
-  server-side generation cancellation.
+  `Compact`, and `Nuke` support, concurrent multi-session multiplexing on one connection, graceful
+  server-side generation cancellation, RAM-only Claim-Check binary uploads, and optional SkiaSharp
+  context-budget image preparation.

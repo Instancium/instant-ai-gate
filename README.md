@@ -35,21 +35,24 @@ For a definitive list of officially supported and tested model configurations, r
 - **Dimension Introspection (`GetEmbeddingDimensionAsync`):** Query native vector width (`n_embd`) directly to provision vector indices prior to ingestion.
 - **Intelligent Auto-Routing:** Embedding requests missing a repository ID (or targeting a non-embedding chat model) are automatically routed to the active dedicated embedding model via `EmbeddingModelResolver`. `HardwareProfilePolicy` also ensures embedding models are never booted under chat profiles when an `Embedding` profile is defined.
 
-### 3. Direct KV-Cache Control
+### 3. Direct KV-Cache Control & Verified Context Surgery
 - **Prefix Checkpointing (`RollbackSession`):** Deterministically truncate the KV-cache suffix to a fixed token boundary without re-evaluating preceding prefixes (backed by `llama_memory_seq_rm`). Fully supported across both CPU and GPU/FlashAttention execution modes.
-- **Selective Sequence Shifting (`ShiftSessionCache`):** Native sliding-window eviction (backed by `llama_memory_seq_rm` + `llama_memory_seq_add`) for plain CPU KV-cache configurations. Enforces a pre-flight `llama_memory_can_shift` guard and rejects unsupported FlashAttention/GPU-offload profiles with `NotSupportedException` rather than corrupting memory.
+- **Pure Prefill (`DecodeSessionMessages`):** Decodes retained turns directly into the KV-cache without sampling or regenerating assistant text, powering verified client-orchestrated `RollbackRedecode` trimming on GPU / FlashAttention profiles.
+- **Selective Sequence Shifting (`ShiftSessionCache`):** Native sliding-window eviction (`llama_memory_seq_rm` + `llama_memory_seq_add`) for plain CPU KV-cache configurations with a pre-flight `llama_memory_can_shift` guard.
 - **Context Recycling:** Pre-allocated native `llama_context` slots are pooled and reused across sessions to minimize allocation latency.
 
-### 4. Zero-Mutation Policy, Streaming Integrity & Fail-Safe Guards
+### 4. Zero-Mutation Policy, Graceful Cancellation & Fail-Safe Guards
 - **Zero-Mutation Policy:** What you send is exactly what resides in memory — no silent pruning or hidden prompt rewrites.
+- **Graceful Server-Side Cancellation (`CancelGeneration`):** Halts native decoding immediately while keeping the session slot and its KV-cache intact, emitting a clean terminal delta (`FinishReason = "cancelled"`).
 - **Pre-Flight Context Guard:** Token capacity is validated *before* dispatching to native decoding; breaches emit a wire-safe `ContextOverflowReport` (mapped to `ContextOverflowException` in .NET clients).
+- **Session-Addressed Error Envelopes:** Operational failures arrive as structured `GatewayErrorEnvelope` records carrying `SessionId` and deterministic `GatewayErrorCode` values, enabling true concurrent multi-session multiplexing over a single SignalR connection.
 - **UTF-8 BPE Stream Safety & Loop Guard:** `BpeStreamDecoder` preserves split multibyte UTF-8 sequences across BPE token boundaries, while `RepetitionGuard` detects and aborts degenerate n-gram repetition loops.
 
-### 5. Native State Protocol (SignalR) & Configurable Payload Guard
-- **Full-Duplex Transport:** Single `/hub/gateway` endpoint supporting incremental delta transmission (`SendPromptDelta`) and real-time token streaming (`ReceiveTokenDelta`).
-- **Configurable Inbound Message Size (`InstantAIGate:Gateway:MaximumReceiveMessageBytes`):** Defaults to 32 KB (matching SignalR) and can be raised up to a hard memory-guard ceiling of 16 MiB (`16777216` bytes) to support inline `image_base64` multimodal payloads without disabling DoS protection.
-- **Single-Pass Media Tokenization:** Image embeddings are computed once and pinned in the KV-cache; `ImageFileContent` is rejected on the remote plane for defense-in-depth.
-- **Constant-Time RBAC:** `ApiKeyAuthMiddleware` validates Bearer tokens (`Authorization: Bearer` or `?access_token=`) in constant time against `InstantAIGate:AdminApiKey` (`GatewayAdmin`) and `InstantAIGate:TenantApiKey` (`GatewayUser`).
+### 5. Dual-Channel Transport: SignalR Control/Stream Bus + RAM-Only Claim-Check HTTP
+- **Full-Duplex SignalR Bus (`/hub/gateway`):** Handles KV-cache sessions, real-time token streaming (`ReceiveTokenDelta`), cancellation (`CancelGeneration`), context surgery, and push telemetry.
+- **Strictly RAM-Only Claim-Check Uploads (`POST /api/attachments`):** Accepts raw binary streams or streaming `multipart/form-data` (bypassing ASP.NET Core temporary disk buffering for full Incognito / RAM-Only compatibility) into a memory-bounded, short-TTL `InMemoryAttachmentStore`. SignalR frames carry only lightweight `AttachmentRefContent` IDs, eliminating +33% Base64 overhead, LOH pressure, and WebSocket Head-of-Line blocking.
+- **Backward-Compatible Inline Fallback (`InstantAIGate:Gateway:MaximumReceiveMessageBytes`):** Configurable between 32 KB and 16 MiB for small inline `image_base64` payloads; `ImageFileContent` remains rejected on the remote plane for defense-in-depth.
+- **Constant-Time RBAC:** `ApiKeyAuthMiddleware` validates Bearer tokens (`Authorization: Bearer` or `?access_token=`) in constant time across both `/hub/gateway` and `/api/attachments`.
 
 ### 6. Real-Time Observability
 - **Event-Driven Telemetry:** Admin metrics (VRAM leases, queue backpressure), native model details, and gateway operational state transitions are streamed reactively via `MetricsBroadcasterWorker`.
@@ -74,7 +77,7 @@ A Blazor WebAssembly diagnostic console (`src/InstantAIGate.Dashboard`) served d
 
 ## Architecture
 
-InstantAIGate enforces strict separation across client SDKs, the ASP.NET Core gateway host, self-service model provisioning, and the native P/Invoke boundary.
+InstantAIGate enforces strict separation across client SDKs, optional native imaging, the ASP.NET Core gateway host, self-service model provisioning, and the native P/Invoke boundary.
 
 <p align="center">
   <img src="media/architecture.svg" alt="InstantAIGate Architecture Diagram" width="800"/>
@@ -82,11 +85,12 @@ InstantAIGate enforces strict separation across client SDKs, the ASP.NET Core ga
 
 | Module | Responsibility |
 | --- | --- |
-| `InstantAIGate.Core` | Domain DTOs, exceptions, `IGatewayHub` / `IGatewayHubAdmin` contracts, `ModelManager`, `ModelProvider`, `SessionInferenceManager`, `DynamicRequestQueue`, `EmbeddingModelResolver`, `GatewayStateManager`, `SystemHardwareTelemetryProvider`. |
+| `InstantAIGate.Core` | Domain DTOs (`ChatMessage`, `AttachmentRefContent`, `AttachmentUploadResponse`, `GatewayErrorEnvelope`), exceptions, `IGatewayHub` / `IGatewayHubAdmin` contracts, `ModelManager`, `ModelProvider`, `SessionInferenceManager`, `DynamicRequestQueue`, `EmbeddingModelResolver`, `GatewayStateManager`, `SystemHardwareTelemetryProvider`. |
 | `InstantAIGate.Native` | P/Invoke bindings (`LlamaNative`, `GgmlNative`, `MtmdNative`), `LlamaInference`, `BpeStreamDecoder`, `RepetitionGuard`, `NativeModelValidator`, Windows DXGI/PDH & Vulkan VRAM probes, and platform native runtimes. |
 | `InstantAIGate.SSR` | Self-Service Runtime (`ModelCatalogService`, `ParallelModelDownloader`) for catalog lookup and multi-stream GGUF asset downloads. |
-| `InstantAIGate.Server` | ASP.NET Core 10 SignalR host (`/hub/gateway`), RBAC middleware, configurable transport options (`GatewayTransportOptions`), startup/download/telemetry background workers, health probes, and Blazor WASM dashboard hosting. |
-| `InstantAIGate.Client` | Official .NET 10 SignalR client SDK: shared `IGatewayConnection`, `IChatClient` / `IChatClientFactory`, `IChatMapReduceClient`, `IGatewayEmbeddingClient`, `IGatewayTelemetryClient`, and pluggable `IChatContextStrategy` implementations. |
+| `InstantAIGate.Server` | ASP.NET Core 10 SignalR host (`/hub/gateway`), RAM-only Claim-Check attachment endpoint (`POST /api/attachments`), RBAC middleware, configurable transport and attachment options, startup/download/telemetry/cleanup background workers, health probes, and Blazor WASM dashboard hosting. |
+| `InstantAIGate.Client` | Official .NET 10 SDK: shared `IGatewayConnection`, `IGatewayConnectionPool`, `ScopedModelGatewayConnection`, `IGatewayAttachmentClient`, `IChatClient` / `IChatClientFactory`, `IChatDiagnosticsClient`, `IChatMapReduceClient`, `IChatContextSurgery`, `IGatewayEmbeddingClient`, `IGatewayTelemetryClient`, `IGatewayStatusWatcher`, and pluggable `IChatContextStrategy` implementations. |
+| `InstantAIGate.Client.Imaging` | Optional SkiaSharp-backed multimodal image preparation and context-budget compression extension (`IImageContextCompressor`, `SkiaImageContextCompressor`, `Original` / `High` / `Balanced` / `Compact` presets, Zero-Mutation default). |
 | `InstantAIGate.Cli` | Reference interactive CLI (`Spectre.Console`) supporting both local in-process engine execution and remote gateway control. |
 | `InstantAIGate.Dashboard` | *(Experimental)* Blazor WebAssembly Control Plane UI for live hardware, VRAM pool, session, and native log inspection. |
 
@@ -129,26 +133,23 @@ Quick summary:
 
 ## Client Integration & Protocol Contract
 
-The complete SignalR wire contract, SDK usage guide, configuration reference, and recovery patterns are documented in the [**Client Integration Guide**](docs/client_integration_guide.md).
+The complete SignalR + HTTP Claim-Check wire contract, SDK usage guide, configuration reference, and recovery patterns are documented in the [**Client Integration Guide**](docs/client_integration_guide.md).
 
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Package&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Purpose | When to Use |
 | --- | --- | --- |
-| **InstantAIGate.Core**<br/>[![InstantAIGate.Core NuGet](https://img.shields.io/nuget/v/InstantAIGate.Core?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Core/) | **Contracts & DTOs.** Strongly-typed DTOs (`InstantAIGate.Core.Dtos.*`), exceptions (`ContextOverflowException`), and hub contracts (`IGatewayHub`, `IGatewayHubAdmin`). | Use when building a custom SignalR transport layer or Control Plane (`IGatewayHubAdmin`) tooling without SDK abstractions. |
-| **InstantAIGate.Client**<br/>[![InstantAIGate.Client NuGet](https://img.shields.io/nuget/v/InstantAIGate.Client?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Client/) | **Official .NET 10 SDK.** Built on `InstantAIGate.Core`; provides shared SignalR connection management, capability-segregated clients, pluggable KV-cache strategies, and checkpointed Map-Reduce orchestration. | Use in .NET applications for immediate, production-ready Data Plane integration (`services.AddInstantAIGateClient(...)`). |
-| **@instancium/ai-gate**<br/>![npm Roadmap](https://img.shields.io/badge/npm-Roadmap-B45309?style=for-the-badge&logo=npm&logoColor=white) | **TypeScript / JavaScript SDK (Planned).** Built on `@microsoft/signalr`; mirrors Data Plane contracts, discriminated multimodal DTOs, async-iterable streaming, embeddings, and KV-cache context strategies. | Use in Node.js backends, BFF services, and browser-based web apps or dashboards once the `2.0` wire contract is frozen. |
-| **instant-ai-gate-client**<br/>![PyPI Roadmap](https://img.shields.io/badge/PyPI-Roadmap-B45309?style=for-the-badge&logo=pypi&logoColor=white) | **Python SDK (Planned).** `asyncio`-native SignalR client with typed multimodal models, explicit KV-cache strategies (`Stateless`, `Conversational`, `Checkpointed`), streaming generators, and native embeddings. | Use in Python AI/ML pipelines, RAG workflows, agent orchestrators, and enterprise data-science backends once the `2.0` wire contract is frozen. |
-
+| **InstantAIGate.Core**<br/>[![InstantAIGate.Core NuGet](https://img.shields.io/nuget/v/InstantAIGate.Core?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Core/) | **Contracts & DTOs.** Strongly-typed DTOs (`InstantAIGate.Core.Dtos.*`), exceptions (`ContextOverflowException`, `GatewayOperationException`), and hub contracts (`IGatewayHub`, `IGatewayHubAdmin`). | Use when building a custom SignalR transport layer or Control Plane (`IGatewayHubAdmin`) tooling without SDK abstractions. |
+| **InstantAIGate.Client**<br/>[![InstantAIGate.Client NuGet](https://img.shields.io/nuget/v/InstantAIGate.Client?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Client/) | **Official .NET 10 SDK.** Built on `InstantAIGate.Core`; provides shared SignalR connection management, connection pooling, model multiplexing, HTTP Claim-Check attachments, pluggable KV-cache strategies, verified context surgery, turn diagnostics, and checkpointed Map-Reduce orchestration. | Use in .NET applications for immediate, production-ready Data Plane integration (`services.AddInstantAIGateClient(...)`). |
+| **InstantAIGate.Client.Imaging**<br/>[![InstantAIGate.Client.Imaging NuGet](https://img.shields.io/nuget/v/InstantAIGate.Client.Imaging?style=for-the-badge&logo=nuget&logoColor=white)](https://www.nuget.org/packages/InstantAIGate.Client.Imaging/) | **Optional Imaging Extension.** SkiaSharp-backed vision-token budget image compressor (`Original` / `High` / `Balanced` / `Compact` presets, Zero-Mutation default). | Add alongside `InstantAIGate.Client` in VLM applications that need automatic context-budget image resizing before Claim-Check upload. |
+| **@instancium/ai-gate**<br/>![npm Roadmap](https://img.shields.io/badge/npm-Roadmap-B45309?style=for-the-badge&logo=npm&logoColor=white) | **TypeScript / JavaScript SDK (Planned).** Built on `@microsoft/signalr`; mirrors Data Plane contracts, Claim-Check uploads, async-iterable streaming, embeddings, and KV-cache context strategies. | Use in Node.js backends, BFF services, and browser-based web apps or dashboards once the `2.0` wire contract is frozen. |
+| **instant-ai-gate-client**<br/>![PyPI Roadmap](https://img.shields.io/badge/PyPI-Roadmap-B45309?style=for-the-badge&logo=pypi&logoColor=white) | **Python SDK (Planned).** `asyncio`-native SignalR + HTTP client with typed multimodal models, explicit KV-cache strategies, streaming generators, and native embeddings. | Use in Python AI/ML pipelines, RAG workflows, agent orchestrators, and enterprise data-science backends once the `2.0` wire contract is frozen. |
 
 #### What `InstantAIGate.Client` Provides
-- **Shared Transport (`IGatewayConnection`):** Thread-safe, lazy SignalR connection management, Bearer API key authentication, configurable reconnect backoff, and `GatewayOperationalStatus.Ready` gating.
-- **Chat & Streaming (`IChatClient` / `IChatClientFactory`):** Multimodal `ChatMessage` and plain-string extensions (`CompleteAsync`, callback `StreamAsync`, and pull-based `IAsyncEnumerable<string> StreamAsync`), with structured `ContextOverflowReport` → `ContextOverflowException` mapping.
-- **Checkpointed Map-Reduce (`IChatMapReduceClient`):** Declarative pipeline (`ChatMapReduceRequest`) that warms up and pins a shared KV-cache prefix, maps independent chunks with verified rollback, performs hierarchical tree reduction (`MaxAggregatedChars`, `ReduceGroupSize`), streams the final synthesis, reports `MapReduceProgress`, and recovers transparently from mid-pipeline session loss.
-- **Pluggable KV-Cache Strategies (`IChatContextStrategy`):**
-  - `StatelessChatContextStrategy` (`ChatContextPolicy.Stateless`) — joins a fresh session per turn and hard-destroys it immediately.
-  - `ConversationalChatContextStrategy` (`ChatContextPolicy.Conversational`) — retains KV-cache across turns and soft-releases via `LeaveSession` on disposal.
-  - `CheckpointedChatContextStrategy` — pins a shared warm-up prefix, verifies every rollback against `GetSessionTokenCount`, and throws `GatewaySessionLostException` if cache integrity is compromised.
-- **Embeddings (`IGatewayEmbeddingClient`):** Single (`EmbedAsync`) and sequential batch (`EmbedBatchAsync`) dense vector generation plus `GetDimensionAsync` with optional fail-fast dimension validation (`ExpectedEmbeddingDimension`).
-- **Read-Only Telemetry (`IGatewayTelemetryClient`):** `GetGatewayStatusAsync`, `GetActiveModelDetailsAsync`, `GetLoadedModelsDetailsAsync`, and `GetSessionTokenCountAsync`.
+- **Shared Transport, Pooling & Model Multiplexing:** `IGatewayConnection` (push-fed readiness gating), `IGatewayConnectionPool` (isolated connections for parallel workloads), and `ScopedModelGatewayConnection` (multiplexing multiple loaded models over one shared SignalR socket).
+- **Claim-Check Attachments (`IGatewayAttachmentClient`):** Uploads raw bytes or streams to RAM-only `POST /api/attachments` and prepares lightweight `AttachmentRefContent` parts (`PrepareMessageAsync`) with optional `InlineAttachmentThresholdBytes` fallback.
+- **Chat, Streaming & Turn Diagnostics (`IChatClient` / `IChatDiagnosticsClient`):** Multimodal `ChatMessage` and plain-string extensions, graceful server-side `CancelGeneration`, concurrent multi-session multiplexing, per-turn `FinishReason`, and post-turn `PastTokens`.
+- **Context Surgery & Checkpointed Map-Reduce (`IChatContextSurgery` / `IChatMapReduceClient`):** Verified `TrimAsync` (`Shift` on CPU, `RollbackRedecode` on FlashAttention / GPU), `CompactAsync`, `NukeAsync`, and declarative prefix-pinned Map-Reduce with automatic session-loss recovery.
+- **Pluggable KV-Cache Strategies (`IChatContextStrategy` + `PrefixWarmedSessionGuard`):** `Stateless`, `MeasuredStateless`, `Conversational`, `Checkpointed`, and `TokenLedger` strategies plus turn-0 system prefix pinning.
+- **Embeddings & Telemetry (`IGatewayEmbeddingClient` / `IGatewayTelemetryClient` / `IGatewayStatusWatcher`):** Sequential and bounded-parallel embeddings (`EmbedBatchParallelAsync`) with fail-fast dimension validation, read-only Data Plane inspection, push status watching (`WatchStatusAsync`), plus opt-in Admin Plane diagnostics and download progress streams.
 
 ### Hardware Acceleration & Cross-Platform Execution
 
@@ -184,11 +185,11 @@ Until version `2.0.0` is released, the public API and wire contract are not froz
 | **Minor** (`x.Y.0`) | New features and behavioral changes that **may affect client applications**. Review the Integration Guide before upgrading. |
 | **Patch** (`x.y.Z`) | Bug fixes that **do not alter integration rules**. Existing DTOs retain their shape. Safe to upgrade. |
 
-The NuGet packages **`InstantAIGate.Core`** and **`InstantAIGate.Client`** are versioned and released together as the primary stability boundary for downstream .NET consumers.
+The NuGet packages **`InstantAIGate.Core`**, **`InstantAIGate.Client`**, and **`InstantAIGate.Client.Imaging`** are versioned and released together as the primary stability boundary for downstream .NET consumers.
 
 ## License & Trademark
 
-Copyright (c) 2026 Instancium™ (https://instancium.com). All rights reserved.
+Copyright (c) 2026 Instancium™ ([https://instancium.com](https://instancium.com)). All rights reserved.
 
 ### Source Code License
 This project's source code is licensed under the **Apache License 2.0**. See [`LICENSE.txt`](LICENSE.txt) for the full text.

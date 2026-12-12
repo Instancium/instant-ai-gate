@@ -27,11 +27,12 @@ This project uses third-party software components. Below is a comprehensive list
 | Microsoft.Extensions.* | MIT | Logging, Options, Hosting, Http, DependencyInjection, Configuration, TimeProvider, TimeProvider.Testing |
 | Microsoft.Extensions.Hosting.WindowsServices | MIT | Windows Service integration for the gateway runtime |
 
-## 4. Client-Side Libraries (CLI)
+## 4. Client-Side & Optional Extension Libraries
 
 | Component | License | Source / Notes |
 | --- | --- | --- |
 | [Spectre.Console](https://github.com/spectreconsole/spectre.console) | MIT | Rich terminal UI framework used by the reference CLI client (`InstantAIGate.Cli`). |
+| [SkiaSharp](https://github.com/mono/SkiaSharp) | MIT | Cross-platform 2D graphics library (`3.119.1`) used exclusively by the optional `InstantAIGate.Client.Imaging` extension package for raster decoding, proportional downscaling, and JPEG encoding. Includes native Google Skia bindings (BSD 3-Clause). |
 
 ## 5. Testing Libraries
 
@@ -54,6 +55,9 @@ Copyright (c) 2023–2026 Georgi Gerganov and contributors. Licensed under the M
 
 ### Qwen Model Family
 Copyright (c) Alibaba Cloud. The Qwen model weights used by InstantAIGate are released under the Apache License 2.0.
+
+### SkiaSharp & Skia
+SkiaSharp is Copyright (c) Microsoft Corporation and contributors, licensed under the MIT License. The underlying Skia graphics engine is Copyright (c) Google Inc., licensed under the BSD 3-Clause License.
 
 ### Spectre.Console, xUnit, Moq, coverlet
 These libraries are distributed under their respective open-source licenses (MIT, Apache 2.0, BSD 3-Clause).
