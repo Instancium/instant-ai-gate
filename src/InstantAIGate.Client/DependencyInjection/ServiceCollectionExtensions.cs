@@ -17,9 +17,11 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 public static class ServiceCollectionExtensions
 {
     /// <summary>
-    /// Registers <see cref="GatewayOptions"/>, <see cref="IGatewayConnection"/>, <see cref="IChatClientFactory"/>,
-    /// <see cref="IChatMapReduceClient"/>, <see cref="IGatewayEmbeddingClient"/>, and
-    /// <see cref="IGatewayTelemetryClient"/> in the service collection.
+    /// Registers <see cref="GatewayOptions"/>, <see cref="IGatewayConnection"/>,
+    /// <see cref="IGatewayConnectionPool"/>, <see cref="IChatClientFactory"/>,
+    /// <see cref="IChatMapReduceClient"/>, <see cref="IGatewayEmbeddingClient"/>,
+    /// <see cref="IGatewayStatusWatcher"/>, and <see cref="IGatewayTelemetryClient"/>
+    /// in the service collection.
     /// </summary>
     /// <param name="services">The target <see cref="IServiceCollection"/>.</param>
     /// <param name="configure">Callback used to configure <see cref="GatewayOptions"/>.</param>
@@ -36,9 +38,11 @@ public static class ServiceCollectionExtensions
             .PostConfigure(options => options.Validate());
 
         services.TryAddSingleton<IGatewayConnection, GatewayConnection>();
+        services.TryAddSingleton<IGatewayConnectionPool, GatewayConnectionPool>();
         services.TryAddSingleton<IChatClientFactory, GatewayChatClientFactory>();
         services.TryAddSingleton<IChatMapReduceClient, ChatMapReduceClient>();
         services.TryAddSingleton<IGatewayEmbeddingClient, GatewayEmbeddingClient>();
+        services.TryAddSingleton<IGatewayStatusWatcher, GatewayStatusWatcher>();
         services.TryAddSingleton<IGatewayTelemetryClient, GatewayTelemetryClient>();
 
         return services;

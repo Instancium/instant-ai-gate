@@ -1,5 +1,6 @@
 namespace InstantAIGate.Client.Telemetry;
 
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -39,4 +40,14 @@ public interface IGatewayTelemetryClient
     /// <param name="cancellationToken">A token to cancel the query.</param>
     /// <returns>The number of tokens currently stored in the session KV-cache.</returns>
     Task<int> GetSessionTokenCountAsync(string sessionId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Yields the current operational status immediately and streams every subsequent transition
+    /// pushed by the gateway until cancelled or the connection closes.
+    /// </summary>
+    /// <param name="cancellationToken">A token to stop watching.</param>
+    /// <returns>Asynchronous stream of <see cref="GatewayStatusDetails"/> snapshots.</returns>
+    IAsyncEnumerable<GatewayStatusDetails> WatchStatusAsync(CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException(
+            $"'{GetType().FullName}' does not implement {nameof(WatchStatusAsync)}.");
 }
