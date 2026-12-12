@@ -1,0 +1,80 @@
+<Project>
+  <!-- ===================================================================== -->
+  <!-- 1. NUGET README & PACKAGE ICON RESOLUTION                             -->
+  <!-- ===================================================================== -->
+  <PropertyGroup Condition="'$(IsPackable)' == 'true'">
+    <!-- Prefer project-local README.md; fall back to repository root README.md -->
+    <PackageReadmeFile Condition="Exists('README.md') or Exists('$(MSBuildThisFileDirectory)README.md')">README.md</PackageReadmeFile>
+
+    <!-- Automatically resolve icon filename from InstanciumPackageIcon -->
+    <PackageIcon Condition="'$(InstanciumPackageIcon)' != '' and Exists('$(InstanciumPackageIcon)')">$([System.IO.Path]::GetFileName('$(InstanciumPackageIcon)'))</PackageIcon>
+  </PropertyGroup>
+
+  <!-- ===================================================================== -->
+  <!-- 2. EXECUTABLES (Exe / WinExe): Copy legal files to build/publish root -->
+  <!-- ===================================================================== -->
+  <ItemGroup Condition="'$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe'">
+    <None Include="$(MSBuildThisFileDirectory)LICENSE.txt"
+          Link="LICENSE.txt"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest"
+          Visible="false"
+          Condition="Exists('$(MSBuildThisFileDirectory)LICENSE.txt')" />
+
+    <None Include="$(MSBuildThisFileDirectory)NOTICE"
+          Link="NOTICE"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest"
+          Visible="false"
+          Condition="Exists('$(MSBuildThisFileDirectory)NOTICE')" />
+
+    <None Include="$(MSBuildThisFileDirectory)THIRD-PARTY-NOTICES.md"
+          Link="THIRD-PARTY-NOTICES.md"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest"
+          Visible="false"
+          Condition="Exists('$(MSBuildThisFileDirectory)THIRD-PARTY-NOTICES.md')" />
+  </ItemGroup>
+
+  <!-- ===================================================================== -->
+  <!-- 3. NUGET PACKAGES (IsPackable=true): Pack legal files, README & icon  -->
+  <!-- ===================================================================== -->
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <!-- Project-local README.md if present; otherwise repository root README.md -->
+    <None Include="README.md"
+          Pack="true"
+          PackagePath="\"
+          Condition="Exists('README.md')" />
+    <None Include="$(MSBuildThisFileDirectory)README.md"
+          Pack="true"
+          PackagePath="\"
+          Visible="false"
+          Condition="!Exists('README.md') and Exists('$(MSBuildThisFileDirectory)README.md')" />
+
+    <!-- Legal files -->
+    <None Include="$(MSBuildThisFileDirectory)LICENSE.txt"
+          Pack="true"
+          PackagePath="\"
+          Visible="false"
+          Condition="Exists('$(MSBuildThisFileDirectory)LICENSE.txt')" />
+
+    <None Include="$(MSBuildThisFileDirectory)NOTICE"
+          Pack="true"
+          PackagePath="\"
+          Visible="false"
+          Condition="Exists('$(MSBuildThisFileDirectory)NOTICE')" />
+
+    <None Include="$(MSBuildThisFileDirectory)THIRD-PARTY-NOTICES.md"
+          Pack="true"
+          PackagePath="\"
+          Visible="false"
+          Condition="Exists('$(MSBuildThisFileDirectory)THIRD-PARTY-NOTICES.md')" />
+
+    <!-- Package icon -->
+    <None Include="$(InstanciumPackageIcon)"
+          Pack="true"
+          PackagePath="\"
+          Visible="false"
+          Condition="'$(InstanciumPackageIcon)' != '' and Exists('$(InstanciumPackageIcon)')" />
+  </ItemGroup>
+</Project>

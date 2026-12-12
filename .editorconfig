@@ -1,0 +1,19 @@
+root = true
+
+[*.cs]
+# Modern .NET apps and internal assemblies do not require CLSCompliant attributes
+dotnet_diagnostic.CA1014.severity = none
+
+# Desktop utility: LoggerMessage source-gen boilerplate is unnecessary overhead
+dotnet_diagnostic.CA1848.severity = none
+dotnet_diagnostic.CA1873.severity = none
+
+# Explicit culture/comparison overloads on internal git/prompt text helpers
+dotnet_diagnostic.CA1305.severity = none
+dotnet_diagnostic.CA1307.severity = none
+dotnet_diagnostic.CA1310.severity = none
+dotnet_diagnostic.CA1861.severity = none
+
+[tests/**/*.cs]
+# Standard xUnit naming convention (Method_Scenario_Expected) uses underscores
+dotnet_diagnostic.CA1707.severity = none

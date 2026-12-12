@@ -1,0 +1,85 @@
+<Project>
+  <!-- ===================================================================== -->
+  <!-- 1. REPOSITORY CONFIGURATION (Edit per repository)                     -->
+  <!-- ===================================================================== -->
+  <PropertyGroup>
+    <!-- Unified SemVer version (managed by Supplier during release) -->
+	  <Version>1.9.0-rc.2</Version>
+
+    <!-- Product identification -->
+    <Product>InstantAIGate</Product>
+    <Description>
+		**InstantAIGate** is a high-throughput, deterministic AI inference gateway developed by Instancium, an independent R&D laboratory. Engineered on a compiled, cross-platform .NET 10 architecture with direct native memory bindings, it establishes Architectural Autonomy and Vendor Independence by allowing teams to deploy production-grade AI solutions within a controlled data perimeter.
+	</Description>
+
+    <!-- Project, repository, and release links -->
+    <PackageProjectUrl>https://instancium.com</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/Instancium/instant-ai-gate</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReleaseNotes>$(RepositoryUrl)/releases/tag/v$(Version)</PackageReleaseNotes>
+    <PackageTags>instancium;ai;inference;dotnet</PackageTags>
+
+    <!-- Repository license mode: 'Apache-2.0' or 'Proprietary' -->
+    <InstanciumLicenseType>Apache-2.0</InstanciumLicenseType>
+
+    <!-- Shared NuGet package icon path (leave empty if no icon is used) -->
+    <InstanciumPackageIcon>$(MSBuildThisFileDirectory)media/ig-logo.png</InstanciumPackageIcon>
+  </PropertyGroup>
+
+  <!-- ===================================================================== -->
+  <!-- 2. ORGANIZATION & LEGAL METADATA (Shared across all repositories)     -->
+  <!-- ===================================================================== -->
+  <PropertyGroup>
+    <Company>Instancium</Company>
+    <Authors>Instancium</Authors>
+    <Copyright>Copyright 2026 Instancium</Copyright>
+    <NeutralLanguage>en-US</NeutralLanguage>
+
+    <!-- NuGet license metadata: SPDX for Open Source, file for Proprietary -->
+    <PackageLicenseExpression Condition="'$(InstanciumLicenseType)' == 'Apache-2.0'">Apache-2.0</PackageLicenseExpression>
+    <PackageLicenseFile Condition="'$(InstanciumLicenseType)' == 'Proprietary'">LICENSE.txt</PackageLicenseFile>
+
+    <!-- Opt-in packaging: projects are not packable unless explicitly enabled -->
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!-- ===================================================================== -->
+  <!-- 3. COMPILER, ANALYZERS & DETERMINISM                                  -->
+  <!-- ===================================================================== -->
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Deterministic>true</Deterministic>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+	<CodeAnalysisTreatWarningsAsErrors>false</CodeAnalysisTreatWarningsAsErrors>
+
+
+	  <!-- Built-in .NET static analysis -->
+	  <EnableNETAnalyzers>false</EnableNETAnalyzers>
+	  <AnalysisLevel>latest-recommended</AnalysisLevel>
+	  <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+	
+    <!-- Deterministic source paths in PDBs on CI runners -->
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true' or '$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
+  </PropertyGroup>
+
+  <!-- ===================================================================== -->
+  <!-- 4. SUPPLY-CHAIN SECURITY (NuGet vulnerability auditing)               -->
+  <!-- ===================================================================== -->
+  <PropertyGroup>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditLevel>moderate</NuGetAuditLevel>
+    <NuGetAuditMode>all</NuGetAuditMode>
+  </PropertyGroup>
+
+  <!-- ===================================================================== -->
+  <!-- 5. SYMBOLS & SOURCELINK                                               -->
+  <!-- ===================================================================== -->
+  <PropertyGroup>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <DebugType>portable</DebugType>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+</Project>
