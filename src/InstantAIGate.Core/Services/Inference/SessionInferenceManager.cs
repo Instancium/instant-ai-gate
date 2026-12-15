@@ -12,12 +12,15 @@ using Microsoft.Extensions.Options;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
 public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposable
 {
+    private const long BytesPerMegabyte = 1024L * 1024L;
+
     private sealed class StatefulSessionEntry : IDisposable
     {
         public SessionStartRequest Request { get; }
@@ -29,6 +32,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         public readonly SemaphoreSlim ContextInitGate = new(1, 1);
         public readonly object LockObj = new();
         public InferenceContext? ActiveContext { get; set; }
+        public bool HasHibernatedSnapshot { get; set; }
         public DateTimeOffset LastAccessed { get; private set; }
         public string? BoundConnectionId { get; set; }
         public CancellationTokenSource? DisconnectGraceCts { get; set; }
@@ -89,6 +93,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     private readonly TimeProvider _timeProvider;
     private readonly TimeSpan _idleTimeout;
     private readonly TimeSpan _disconnectGracePeriod;
+    private readonly IKvCacheSnapshotStore? _kvCacheSnapshotStore;
     private readonly ConcurrentDictionary<string, StatefulSessionEntry> _sessions = new();
     private readonly ITimer _cleanupTimer;
     private bool _disposed;
@@ -100,12 +105,14 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         TimeProvider? timeProvider = null,
         TimeSpan? idleTimeout = null,
         IOptions<SessionSettings>? sessionOptions = null,
-        TimeSpan? disconnectGracePeriod = null)
+        TimeSpan? disconnectGracePeriod = null,
+        IKvCacheSnapshotStore? kvCacheSnapshotStore = null)
     {
         _modelManager = modelManager ?? throw new ArgumentNullException(nameof(modelManager));
         _backendFacade = backendFacade ?? throw new ArgumentNullException(nameof(backendFacade));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _kvCacheSnapshotStore = kvCacheSnapshotStore;
 
         var options = sessionOptions?.Value ?? new SessionSettings();
         _idleTimeout = idleTimeout ?? options.IdleTimeout;
@@ -125,9 +132,10 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
 
     /// <summary>
     /// Creates or resumes a session with optional connection binding. Idempotent:
-    /// if the session already exists (e.g. client reconnected after a network blink),
-    /// it cancels any pending disconnect grace timer, rebinds the connectionId,
-    /// touches the entry, and preserves the KV-cache.
+    /// if the session already exists (active in VRAM or hibernated in RAM), it cancels any pending
+    /// disconnect grace timer, rebinds the connectionId, touches the entry, and preserves the KV-cache.
+    /// If the session was previously hibernated to RAM after grace expiration, reattaches its metadata
+    /// so <c>GetSessionTokenCount</c> stays consistent while deferring VRAM allocation until inference.
     /// </summary>
     public Task CreateSessionAsync(SessionStartRequest request, string? connectionId, CancellationToken ct = default)
     {
@@ -142,12 +150,14 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                 existingSession.Touch(_timeProvider.GetUtcNow());
             }
             _logger.LogInformation(
-                "Resumed existing session {SessionId} after reconnect (BoundConnectionId: {ConnectionId}). KV-cache preserved.",
-                request.SessionId, connectionId ?? "none");
+                "Resumed existing session {SessionId} after reconnect (BoundConnectionId: {ConnectionId}, Hibernated={Hibernated}). KV-cache preserved.",
+                request.SessionId, connectionId ?? "none", existingSession.HasHibernatedSnapshot);
             return Task.CompletedTask;
         }
 
         var entry = new StatefulSessionEntry(request, _timeProvider.GetUtcNow(), connectionId);
+        bool reattachedFromRam = TryAttachHibernatedMetadata(entry);
+
         if (!_sessions.TryAdd(request.SessionId, entry))
         {
             if (_sessions.TryGetValue(request.SessionId, out var racedSession))
@@ -165,9 +175,19 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
             return Task.CompletedTask;
         }
 
-        _logger.LogInformation(
-            "Created new session {SessionId} for model {RepoId} (BoundConnectionId: {ConnectionId})",
-            request.SessionId, request.RepoId, connectionId ?? "none");
+        if (reattachedFromRam)
+        {
+            _logger.LogInformation(
+                "Reattached session {SessionId} to hibernated RAM KV-cache for model {RepoId} (PastTokens={PastTokens}, BoundConnectionId={ConnectionId}).",
+                request.SessionId, request.RepoId, entry.PastTokens, connectionId ?? "none");
+        }
+        else
+        {
+            _logger.LogInformation(
+                "Created new session {SessionId} for model {RepoId} (BoundConnectionId: {ConnectionId})",
+                request.SessionId, request.RepoId, connectionId ?? "none");
+        }
+
         return Task.CompletedTask;
     }
 
@@ -203,7 +223,8 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     /// <summary>
     /// Called when a transport connection drops. Identifies all sessions bound
     /// to this connectionId and arms a Grace Period timer. If the client does not
-    /// reconnect within the grace period, the session slot is automatically evicted.
+    /// reconnect within the grace period, the session's KV-cache is hibernated to bounded RAM
+    /// (when enabled) and its VRAM slot is released.
     /// </summary>
     public void NotifyConnectionDisconnected(string connectionId)
     {
@@ -236,10 +257,24 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         try
         {
             await Task.Delay(_disconnectGracePeriod, _timeProvider, cts.Token);
+
+            bool hibernated = TryHibernateSessionNonBlocking(sessionId, destroySlot: false, reason: "disconnect_grace_expired");
+            bool hasPreservedSnapshot = hibernated || HasLiveHibernatedSnapshot(sessionId);
+            if (hasPreservedSnapshot)
+            {
+                _logger.LogInformation(
+                    "Grace period expired for disconnected session {SessionId}. KV-cache preserved in RAM; detaching active entry.",
+                    sessionId);
+                // Keep the RAM snapshot so a later reconnect can rehydrate transparently,
+                // while removing the disconnected entry from the active sessions table.
+                await ReleaseSessionInternalAsync(sessionId, destroySlot: false, removeHibernatedSnapshot: false);
+                return;
+            }
+
             _logger.LogInformation(
                 "Grace period expired for disconnected session {SessionId}. Evicting context from VRAM.",
                 sessionId);
-            await ReleaseSessionAsync(sessionId, destroySlot: false, CancellationToken.None);
+            await ReleaseSessionInternalAsync(sessionId, destroySlot: false, removeHibernatedSnapshot: true);
         }
         catch (OperationCanceledException)
         {
@@ -259,18 +294,47 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         }
     }
 
+    private bool HasLiveHibernatedSnapshot(string sessionId)
+    {
+        if (_kvCacheSnapshotStore is null || !_sessions.TryGetValue(sessionId, out var session))
+        {
+            return false;
+        }
+
+        try
+        {
+            lock (session.LockObj)
+            {
+                return session.HasHibernatedSnapshot && _kvCacheSnapshotStore.Contains(sessionId);
+            }
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Releases a session. Signals any active generation turn to cancel BEFORE awaiting
     /// <c>ExecutionGate</c> so release/force-kill never deadlocks against an in-flight turn,
     /// while still waiting for native <c>llama_decode</c> to exit to prevent 0xc0000005 crashes.
+    /// Explicit release/destroy also purges any RAM-hibernated snapshot for <paramref name="sessionId"/>.
     /// </summary>
     public async Task ReleaseSessionAsync(string sessionId, bool destroySlot = false, CancellationToken ct = default)
     {
-        await ReleaseSessionInternalAsync(sessionId, destroySlot);
+        await ReleaseSessionInternalAsync(sessionId, destroySlot, removeHibernatedSnapshot: true);
     }
 
-    private async Task<bool> ReleaseSessionInternalAsync(string sessionId, bool destroySlot)
+    private async Task<bool> ReleaseSessionInternalAsync(
+        string sessionId,
+        bool destroySlot,
+        bool removeHibernatedSnapshot)
     {
+        if (removeHibernatedSnapshot)
+        {
+            _kvCacheSnapshotStore?.TryRemove(sessionId);
+        }
+
         if (!_sessions.TryRemove(sessionId, out var session))
         {
             return false;
@@ -302,7 +366,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                     "Force-destroying session {SessionId} with VRAM slot release",
                     sessionId);
             }
-            else
+            else if (session.ActiveContext != null)
             {
                 _logger.LogInformation(
                     "Releasing session {SessionId}, returning context to pool",
@@ -349,6 +413,14 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
             return 0;
         }
 
+        int purgedSnapshots = _kvCacheSnapshotStore?.RemoveByRepoId(repoId) ?? 0;
+        if (purgedSnapshots > 0)
+        {
+            _logger.LogInformation(
+                "Purged {Count} hibernated RAM KV-cache snapshot(s) for unloading model '{RepoId}'.",
+                purgedSnapshots, repoId);
+        }
+
         var candidates = new List<string>();
         foreach (var kvp in _sessions)
         {
@@ -378,7 +450,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         foreach (string sessionId in candidates)
         {
             ct.ThrowIfCancellationRequested();
-            if (await ReleaseSessionInternalAsync(sessionId, destroySlot))
+            if (await ReleaseSessionInternalAsync(sessionId, destroySlot, removeHibernatedSnapshot: true))
             {
                 evicted++;
             }
@@ -511,14 +583,14 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
 
             await ReclaimSlotIfModelAtCapacityAsync(sessionId, session.RepoId, ct);
 
+            InferenceContext acquiredContext;
             try
             {
-                session.ActiveContext = await _modelManager.AcquireContextAsync(session.RepoId, ct);
-                return session.ActiveContext;
+                acquiredContext = await _modelManager.AcquireContextAsync(session.RepoId, ct);
             }
             catch (GatewayOperationException ex) when (ex.ErrorCode == GatewayErrorCode.InsufficientVram)
             {
-                int reclaimed = await ReclaimDisconnectedSessionsForVramAsync(sessionId, ct);
+                int reclaimed = await ReclaimInactiveSessionsForVramAsync(sessionId, ct);
                 if (reclaimed <= 0)
                 {
                     throw;
@@ -526,12 +598,32 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
 
                 _logger.LogWarning(
                     "Context allocation for session {SessionId} on '{RepoId}' hit VRAM pressure; " +
-                    "reclaimed {ReclaimedCount} disconnected grace-period session(s) and retrying once.",
+                    "reclaimed {ReclaimedCount} inactive session(s) and retrying once.",
                     sessionId, session.RepoId, reclaimed);
 
-                session.ActiveContext = await _modelManager.AcquireContextAsync(session.RepoId, ct);
-                return session.ActiveContext;
+                acquiredContext = await _modelManager.AcquireContextAsync(session.RepoId, ct);
             }
+
+            bool needsWakeup;
+            lock (session.LockObj)
+            {
+                needsWakeup = session.HasHibernatedSnapshot;
+            }
+
+            if (needsWakeup)
+            {
+                if (!TryRestoreHibernatedState(sessionId, session, acquiredContext))
+                {
+                    acquiredContext.Dispose();
+                    throw new GatewayOperationException(
+                        sessionId,
+                        GatewayErrorCode.SessionNotFound,
+                        $"Hibernated KV-cache for session '{sessionId}' expired or could not be restored into VRAM.");
+                }
+            }
+
+            session.ActiveContext = acquiredContext;
+            return session.ActiveContext;
         }
         finally
         {
@@ -540,10 +632,15 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     }
 
     /// <summary>
-    /// Proactively evicts the least-recently-used non-generating session (preferring disconnected
-    /// grace-period sessions over connected idle ones) when the target model has already reached
-    /// its configured <see cref="ModelSettings.MaxContexts"/> ceiling.
-    /// WHY: prevents new interactive requests from stalling behind lingering disconnected tabs.
+    /// Proactively reclaims a non-generating session slot when the target model has reached
+    /// <see cref="ModelSettings.MaxContexts"/>:
+    /// <list type="bullet">
+    ///   <item>Any inactive session (disconnected first, then LRU connected idle) may be losslessly
+    ///   hibernated into bounded host RAM so its warm VRAM slot is reused without state loss.</item>
+    ///   <item>Only disconnected grace-period sessions may be destructively evicted if hibernation is
+    ///   unavailable; live connected sessions are never silently destroyed and callers wait on the
+    ///   <c>MaxContexts</c> ceiling instead.</item>
+    /// </list>
     /// </summary>
     private async Task ReclaimSlotIfModelAtCapacityAsync(string requestingSessionId, string repoId, CancellationToken ct)
     {
@@ -595,27 +692,48 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         }
 
         // Priority: oldest disconnected grace-period session first, then oldest connected idle session.
-        var victim = candidates
+        foreach (var victim in candidates
             .OrderByDescending(c => c.IsDisconnected)
-            .ThenBy(c => c.LastAccessed)
-            .First();
+            .ThenBy(c => c.LastAccessed))
+        {
+            ct.ThrowIfCancellationRequested();
 
-        ct.ThrowIfCancellationRequested();
-        _logger.LogInformation(
-            "Model '{RepoId}' context pool saturated ({Allocated}/{MaxContexts}); " +
-            "evicting LRU inactive session {VictimSessionId} (Disconnected={IsDisconnected}) for {RequestingSessionId}.",
-            repoId, allocatedCount, maxContexts, victim.SessionId, victim.IsDisconnected, requestingSessionId);
+            if (TryHibernateSessionNonBlocking(victim.SessionId, destroySlot: false, reason: "lru_slot_reclaim"))
+            {
+                _logger.LogInformation(
+                    "Model '{RepoId}' context pool saturated ({Allocated}/{MaxContexts}); " +
+                    "hibernated LRU session {VictimSessionId} (Disconnected={IsDisconnected}) to RAM for {RequestingSessionId}.",
+                    repoId, allocatedCount, maxContexts, victim.SessionId, victim.IsDisconnected, requestingSessionId);
+                return;
+            }
 
-        await ReleaseSessionInternalAsync(victim.SessionId, destroySlot: false);
+            // WHY DISCONNECTED ONLY: silently destroying a live connected session violates
+            // Zero-Mutation and the MaxContexts backpressure contract when RAM hibernation is unavailable.
+            if (!victim.IsDisconnected)
+            {
+                continue;
+            }
+
+            _logger.LogInformation(
+                "Model '{RepoId}' context pool saturated ({Allocated}/{MaxContexts}); " +
+                "evicting disconnected grace-period session {VictimSessionId} for {RequestingSessionId}.",
+                repoId, allocatedCount, maxContexts, victim.SessionId, requestingSessionId);
+
+            if (await ReleaseSessionInternalAsync(victim.SessionId, destroySlot: false, removeHibernatedSnapshot: true))
+            {
+                return;
+            }
+        }
     }
 
     /// <summary>
-    /// Destroys native VRAM contexts held by non-generating disconnected grace-period sessions
-    /// across all loaded models when a fresh context allocation encounters VRAM exhaustion.
+    /// Reclaims VRAM held by non-generating inactive sessions across all loaded models (preferring
+    /// disconnected grace-period sessions first) when native context allocation hits VRAM exhaustion.
+    /// Hibernates KV-cache into RAM before destroying the native context slot whenever possible.
     /// </summary>
-    private async Task<int> ReclaimDisconnectedSessionsForVramAsync(string requestingSessionId, CancellationToken ct)
+    private async Task<int> ReclaimInactiveSessionsForVramAsync(string requestingSessionId, CancellationToken ct)
     {
-        var victims = new List<(string SessionId, DateTimeOffset LastAccessed)>();
+        var victims = new List<(string SessionId, bool IsDisconnected, DateTimeOffset LastAccessed)>();
 
         foreach (var kvp in _sessions)
         {
@@ -629,11 +747,10 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
             {
                 lock (entry.LockObj)
                 {
-                    bool isDisconnected = entry.DisconnectGraceCts != null;
                     bool isGenerating = entry.ExecutionGate.CurrentCount == 0 || entry.ActiveTurnScope != null;
-                    if (isDisconnected && !isGenerating && entry.ActiveContext != null)
+                    if (!isGenerating && entry.ActiveContext != null)
                     {
-                        victims.Add((kvp.Key, entry.LastAccessed));
+                        victims.Add((kvp.Key, entry.DisconnectGraceCts != null, entry.LastAccessed));
                     }
                 }
             }
@@ -643,16 +760,288 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         }
 
         int reclaimed = 0;
-        foreach (var victim in victims.OrderBy(v => v.LastAccessed))
+        foreach (var victim in victims
+            .OrderByDescending(v => v.IsDisconnected)
+            .ThenBy(v => v.LastAccessed))
         {
             ct.ThrowIfCancellationRequested();
-            if (await ReleaseSessionInternalAsync(victim.SessionId, destroySlot: true))
+
+            if (TryHibernateSessionNonBlocking(victim.SessionId, destroySlot: true, reason: "vram_pressure"))
+            {
+                reclaimed++;
+                continue;
+            }
+
+            if (victim.IsDisconnected
+                && await ReleaseSessionInternalAsync(victim.SessionId, destroySlot: true, removeHibernatedSnapshot: true))
             {
                 reclaimed++;
             }
         }
 
         return reclaimed;
+    }
+
+    /// <summary>
+    /// Attempts to export a non-generating session's KV-cache into bounded RAM and release its
+    /// native VRAM context without blocking on any active generation turn.
+    /// WHY NON-BLOCKING GATES (<c>Wait(0)</c>): eliminates any lock-order cycle when one session's
+    /// <see cref="GetOrCreateContextAsync"/> hibernates another session.
+    /// </summary>
+    private bool TryHibernateSessionNonBlocking(string sessionId, bool destroySlot, string reason)
+    {
+        if (_disposed || _kvCacheSnapshotStore is not { IsEnabled: true })
+        {
+            return false;
+        }
+
+        if (!_sessions.TryGetValue(sessionId, out var session))
+        {
+            return false;
+        }
+
+        bool execGateAcquired = false;
+        bool initGateAcquired = false;
+        try
+        {
+            execGateAcquired = session.ExecutionGate.Wait(0);
+            if (!execGateAcquired)
+            {
+                return false;
+            }
+
+            initGateAcquired = session.ContextInitGate.Wait(0);
+            if (!initGateAcquired)
+            {
+                return false;
+            }
+
+            InferenceContext? activeContext;
+            int pastTokens;
+            int[] tokenSequence;
+            string repoId;
+
+            lock (session.LockObj)
+            {
+                if (session.ActiveTurnScope != null || session.ActiveContext == null || session.PastTokens <= 0)
+                {
+                    return false;
+                }
+
+                activeContext = session.ActiveContext;
+                pastTokens = session.PastTokens;
+                tokenSequence = session.TokenSequence.ToArray();
+                repoId = session.RepoId;
+            }
+
+            KvCacheSnapshotFingerprint? fingerprint = TryBuildFingerprint(repoId);
+            if (fingerprint is null)
+            {
+                return false;
+            }
+
+            var sw = Stopwatch.StartNew();
+            byte[]? stateBytes = _backendFacade.ExportSequenceState(
+                activeContext.TextContext.Handle,
+                seqId: 0,
+                maxBytes: _kvCacheSnapshotStore.MaxSnapshotBytes);
+            sw.Stop();
+
+            if (stateBytes is null || stateBytes.Length == 0)
+            {
+                _logger.LogDebug(
+                    "Skipped RAM hibernation for session {SessionId} (Reason={Reason}): backend returned no state or exceeded MaxSnapshotBytes ({MaxMb} MB).",
+                    sessionId, reason, _kvCacheSnapshotStore.MaxSnapshotBytes / BytesPerMegabyte);
+                return false;
+            }
+
+            KvCacheSnapshotStoreResult storeResult = _kvCacheSnapshotStore.TryStore(
+                sessionId,
+                fingerprint,
+                stateBytes,
+                pastTokens,
+                tokenSequence);
+
+            if (!storeResult.Succeeded)
+            {
+                _logger.LogWarning(
+                    "RAM hibernation rejected for session {SessionId} (Reason={Reason}, Failure={Failure}, Size={SizeMb:F1} MB).",
+                    sessionId, reason, storeResult.Failure, stateBytes.LongLength / (double)BytesPerMegabyte);
+                return false;
+            }
+
+            lock (session.LockObj)
+            {
+                session.ActiveContext = null;
+                session.HasHibernatedSnapshot = true;
+            }
+
+            if (destroySlot)
+            {
+                activeContext.SuppressPool = true;
+            }
+
+            activeContext.Dispose();
+
+            _logger.LogInformation(
+                "Hibernated session {SessionId} to RAM (Reason={Reason}, PastTokens={PastTokens}, Size={SizeMb:F1} MB, " +
+                "Elapsed={ElapsedMs:F1} ms, PoolUsed={PoolMb:F1} MB, LruEvicted={Evicted}, DestroySlot={DestroySlot}).",
+                sessionId,
+                reason,
+                pastTokens,
+                stateBytes.LongLength / (double)BytesPerMegabyte,
+                sw.Elapsed.TotalMilliseconds,
+                _kvCacheSnapshotStore.CurrentTotalBytes / (double)BytesPerMegabyte,
+                storeResult.EvictedCount,
+                destroySlot);
+
+            return true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to hibernate session {SessionId} (Reason={Reason}).", sessionId, reason);
+            return false;
+        }
+        finally
+        {
+            if (initGateAcquired)
+            {
+                try
+                {
+                    session.ContextInitGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+
+            if (execGateAcquired)
+            {
+                try
+                {
+                    session.ExecutionGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+    }
+
+    private bool TryAttachHibernatedMetadata(StatefulSessionEntry entry)
+    {
+        if (_kvCacheSnapshotStore is not { IsEnabled: true })
+        {
+            return false;
+        }
+
+        KvCacheSnapshotFingerprint? fingerprint = TryBuildFingerprint(entry.RepoId);
+        if (fingerprint is null)
+        {
+            return false;
+        }
+
+        if (!_kvCacheSnapshotStore.TryPeekMetadata(
+            entry.Request.SessionId,
+            fingerprint,
+            out int pastTokens,
+            out int[] tokenSequence))
+        {
+            return false;
+        }
+
+        entry.PastTokens = pastTokens;
+        entry.TokenSequence.Clear();
+        entry.TokenSequence.AddRange(tokenSequence);
+        entry.HasHibernatedSnapshot = true;
+        return true;
+    }
+
+    private bool TryRestoreHibernatedState(
+        string sessionId,
+        StatefulSessionEntry session,
+        InferenceContext targetContext)
+    {
+        if (_kvCacheSnapshotStore is null)
+        {
+            ResetHibernatedMarkers(session);
+            return false;
+        }
+
+        KvCacheSnapshotFingerprint? fingerprint = TryBuildFingerprint(session.RepoId);
+        if (fingerprint is null
+            || !_kvCacheSnapshotStore.TryTake(sessionId, fingerprint, out KvCacheSnapshot? snapshot)
+            || snapshot is null)
+        {
+            ResetHibernatedMarkers(session);
+            _logger.LogWarning(
+                "Hibernated RAM snapshot for session {SessionId} was expired, evicted, or incompatible on wake-up.",
+                sessionId);
+            return false;
+        }
+
+        var sw = Stopwatch.StartNew();
+        bool imported = _backendFacade.ImportSequenceState(
+            targetContext.TextContext.Handle,
+            seqId: 0,
+            snapshot.StateBytes);
+        sw.Stop();
+
+        if (!imported)
+        {
+            ResetHibernatedMarkers(session);
+            _logger.LogError(
+                "Native backend rejected KV-cache state import for session {SessionId} ({SizeMb:F1} MB).",
+                sessionId, snapshot.ByteLength / (double)BytesPerMegabyte);
+            return false;
+        }
+
+        lock (session.LockObj)
+        {
+            session.HasHibernatedSnapshot = false;
+            session.PastTokens = snapshot.PastTokens;
+            session.TokenSequence.Clear();
+            session.TokenSequence.AddRange(snapshot.TokenSequence);
+            session.Touch(_timeProvider.GetUtcNow());
+        }
+
+        _logger.LogInformation(
+            "Restored hibernated session {SessionId} from RAM to VRAM (PastTokens={PastTokens}, Size={SizeMb:F1} MB, Elapsed={ElapsedMs:F1} ms).",
+            sessionId,
+            snapshot.PastTokens,
+            snapshot.ByteLength / (double)BytesPerMegabyte,
+            sw.Elapsed.TotalMilliseconds);
+
+        return true;
+    }
+
+    private void ResetHibernatedMarkers(StatefulSessionEntry session)
+    {
+        lock (session.LockObj)
+        {
+            session.HasHibernatedSnapshot = false;
+            session.PastTokens = 0;
+            session.TokenSequence.Clear();
+        }
+    }
+
+    private KvCacheSnapshotFingerprint? TryBuildFingerprint(string repoId)
+    {
+        ModelSettings? settings = _modelManager.GetModelSettings(repoId);
+        if (settings is null)
+        {
+            return null;
+        }
+
+        return new KvCacheSnapshotFingerprint(
+            settings.RepoId,
+            settings.ContextSize,
+            settings.KvCacheQuantization ?? string.Empty,
+            settings.FlashAttention);
     }
 
     /// <inheritdoc />
@@ -662,6 +1051,8 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         {
             return;
         }
+
+        _kvCacheSnapshotStore?.TryRemove(sessionId);
 
         if (!_sessions.TryGetValue(sessionId, out var session))
         {
@@ -678,6 +1069,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
             {
                 poisoned = session.ActiveContext;
                 session.ActiveContext = null;
+                session.HasHibernatedSnapshot = false;
                 session.PastTokens = 0;
                 session.TokenSequence.Clear();
                 session.Touch(_timeProvider.GetUtcNow());
@@ -715,6 +1107,17 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
 
         using (await AcquireSessionExecutionGateAsync(sessionId, ct))
         {
+            bool needsWakeup;
+            lock (session.LockObj)
+            {
+                needsWakeup = session.ActiveContext == null && session.HasHibernatedSnapshot;
+            }
+
+            if (needsWakeup)
+            {
+                await GetOrCreateContextAsync(sessionId, ct);
+            }
+
             lock (session.LockObj)
             {
                 if (targetTokenPosition < 0 || targetTokenPosition > session.PastTokens)
@@ -753,6 +1156,17 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
 
         using (await AcquireSessionExecutionGateAsync(sessionId, ct))
         {
+            bool needsWakeup;
+            lock (session.LockObj)
+            {
+                needsWakeup = session.ActiveContext == null && session.HasHibernatedSnapshot;
+            }
+
+            if (needsWakeup)
+            {
+                await GetOrCreateContextAsync(sessionId, ct);
+            }
+
             lock (session.LockObj)
             {
                 if (startPos < 0 || count <= 0 || (startPos + count) > session.PastTokens)
@@ -917,11 +1331,22 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
 
     public async Task CleanupIdleSessionsAsync()
     {
+        int purgedSnapshots = _kvCacheSnapshotStore?.PurgeExpired() ?? 0;
+        if (purgedSnapshots > 0)
+        {
+            _logger.LogInformation(
+                "Purged {Count} expired hibernated KV-cache snapshot(s) from RAM.",
+                purgedSnapshots);
+        }
+
         var now = _timeProvider.GetUtcNow();
         foreach (var kvp in _sessions)
         {
             var session = kvp.Value;
-            bool shouldEvict;
+            bool hasAllocatedContext;
+            bool hasHibernatedSnapshot;
+            bool isIdleExpired;
+
             try
             {
                 lock (session.LockObj)
@@ -930,7 +1355,10 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                     {
                         continue;
                     }
-                    shouldEvict = now - session.LastAccessed > _idleTimeout;
+
+                    hasAllocatedContext = session.ActiveContext != null;
+                    hasHibernatedSnapshot = session.HasHibernatedSnapshot;
+                    isIdleExpired = now - session.LastAccessed > _idleTimeout;
                 }
             }
             catch (ObjectDisposedException)
@@ -938,11 +1366,30 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                 continue;
             }
 
-            if (shouldEvict)
+            if (hasHibernatedSnapshot && !hasAllocatedContext)
             {
-                _logger.LogInformation("Evicting expired idle session {SessionId}", kvp.Key);
-                await ReleaseSessionAsync(kvp.Key, destroySlot: false);
+                if (_kvCacheSnapshotStore is null || !_kvCacheSnapshotStore.Contains(kvp.Key))
+                {
+                    _logger.LogInformation(
+                        "Removing hibernated session {SessionId} after its RAM snapshot expired or was LRU-evicted.",
+                        kvp.Key);
+                    await ReleaseSessionInternalAsync(kvp.Key, destroySlot: false, removeHibernatedSnapshot: true);
+                }
+                continue;
             }
+
+            if (!isIdleExpired)
+            {
+                continue;
+            }
+
+            if (hasAllocatedContext && TryHibernateSessionNonBlocking(kvp.Key, destroySlot: false, reason: "idle_timeout"))
+            {
+                continue;
+            }
+
+            _logger.LogInformation("Evicting expired idle session {SessionId}", kvp.Key);
+            await ReleaseSessionInternalAsync(kvp.Key, destroySlot: false, removeHibernatedSnapshot: true);
         }
     }
 
@@ -951,6 +1398,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         if (_disposed) return;
         _disposed = true;
         _cleanupTimer.Dispose();
+        _kvCacheSnapshotStore?.Clear();
         foreach (var session in _sessions.Values)
         {
             session.Dispose();

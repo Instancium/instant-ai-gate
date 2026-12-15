@@ -5,13 +5,16 @@ using InstantAIGate.Core.Interfaces.Infrastructure;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 /// <summary>
 /// Vendor-agnostic VRAM probe built on the Vulkan API.
-/// Reports the total size of all DEVICE_LOCAL memory heaps, which is the physical
-/// VRAM visible to the ggml-vulkan backend on NVIDIA, AMD, Intel and MoltenVK hosts,
-/// on both Windows and Linux.
+/// Reports physical <c>DEVICE_LOCAL</c> VRAM visible to the <c>ggml-vulkan</c> backend on
+/// NVIDIA, AMD, Intel, and MoltenVK hosts across Windows and Linux.
+/// WHY DISCRETE-GPU FILTERING: hybrid laptops expose both a discrete GPU (for example 8 GB RTX)
+/// and an integrated GPU whose <c>DEVICE_LOCAL</c> heap maps shared system RAM (for example 16 GB).
+/// Summing both inflated reported VRAM to 24 GB and masked genuine discrete VRAM exhaustion.
 /// </summary>
 public sealed class VulkanVramProbe : IVramProbe, IDisposable
 {
@@ -19,6 +22,11 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
     private const uint VkStructureTypeInstanceCreateInfo = 1;
     private const uint VkMemoryHeapDeviceLocalBit = 1;
     private const uint VkApiVersion11 = (1u << 22) | (1u << 12);
+    private const uint VkPhysicalDeviceTypeIntegratedGpu = 1;
+    private const uint VkPhysicalDeviceTypeDiscreteGpu = 2;
+    private const uint VkPhysicalDeviceTypeCpu = 4;
+    private const int VkPhysicalDevicePropertiesBufferSize = 2048;
+    private const int VkPhysicalDeviceTypeByteOffset = 16;
     private const int MaxPhysicalDevices = 16;
     private const int MaxMemoryHeaps = 16;
     private const string ProviderName = "Vulkan (ggml-vulkan backend)";
@@ -33,6 +41,7 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
     private VkCreateInstanceProc? _vkCreateInstance;
     private VkDestroyInstanceProc? _vkDestroyInstance;
     private VkEnumeratePhysicalDevicesProc? _vkEnumeratePhysicalDevices;
+    private VkGetPhysicalDevicePropertiesProc? _vkGetPhysicalDeviceProperties;
     private VkGetPhysicalDeviceMemoryPropertiesProc? _vkGetPhysicalDeviceMemoryProperties;
     private long _cachedTotalBytes;
     private bool _cacheValid;
@@ -96,6 +105,7 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
         if (_vkCreateInstance != null &&
             _vkDestroyInstance != null &&
             _vkEnumeratePhysicalDevices != null &&
+            _vkGetPhysicalDeviceProperties != null &&
             _vkGetPhysicalDeviceMemoryProperties != null)
         {
             return true;
@@ -111,12 +121,14 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
             if (NativeLibrary.TryGetExport(handle, "vkCreateInstance", out IntPtr createPtr) &&
                 NativeLibrary.TryGetExport(handle, "vkDestroyInstance", out IntPtr destroyPtr) &&
                 NativeLibrary.TryGetExport(handle, "vkEnumeratePhysicalDevices", out IntPtr enumeratePtr) &&
+                NativeLibrary.TryGetExport(handle, "vkGetPhysicalDeviceProperties", out IntPtr propsPtr) &&
                 NativeLibrary.TryGetExport(handle, "vkGetPhysicalDeviceMemoryProperties", out IntPtr memoryPropsPtr))
             {
                 _libraryHandle = handle;
                 _vkCreateInstance = Marshal.GetDelegateForFunctionPointer<VkCreateInstanceProc>(createPtr);
                 _vkDestroyInstance = Marshal.GetDelegateForFunctionPointer<VkDestroyInstanceProc>(destroyPtr);
                 _vkEnumeratePhysicalDevices = Marshal.GetDelegateForFunctionPointer<VkEnumeratePhysicalDevicesProc>(enumeratePtr);
+                _vkGetPhysicalDeviceProperties = Marshal.GetDelegateForFunctionPointer<VkGetPhysicalDevicePropertiesProc>(propsPtr);
                 _vkGetPhysicalDeviceMemoryProperties =
                     Marshal.GetDelegateForFunctionPointer<VkGetPhysicalDeviceMemoryPropertiesProc>(memoryPropsPtr);
                 return true;
@@ -141,6 +153,7 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
             EngineVersion = 0,
             ApiVersion = VkApiVersion11
         };
+
         var createInfo = new VkInstanceCreateInfo
         {
             SType = VkStructureTypeInstanceCreateInfo,
@@ -174,24 +187,63 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
                 return 0;
             }
 
-            long totalDeviceLocalBytes = 0;
+            byte* devicePropsBuf = stackalloc byte[VkPhysicalDevicePropertiesBufferSize];
+            var deviceCaps = new List<(uint DeviceType, long PrimaryDeviceLocalBytes)>((int)readCount);
+
             for (uint deviceIndex = 0; deviceIndex < readCount; deviceIndex++)
             {
-                VkPhysicalDeviceMemoryProperties props = default;
-                _vkGetPhysicalDeviceMemoryProperties!(devices[deviceIndex], &props);
-                uint heapCount = Math.Min(props.MemoryHeapCount, MaxMemoryHeaps);
+                new Span<byte>(devicePropsBuf, VkPhysicalDevicePropertiesBufferSize).Clear();
+                _vkGetPhysicalDeviceProperties!(devices[deviceIndex], devicePropsBuf);
+                uint deviceType = *(uint*)(devicePropsBuf + VkPhysicalDeviceTypeByteOffset);
+
+                VkPhysicalDeviceMemoryProperties memProps = default;
+                _vkGetPhysicalDeviceMemoryProperties!(devices[deviceIndex], &memProps);
+                uint heapCount = Math.Min(memProps.MemoryHeapCount, MaxMemoryHeaps);
+
+                // WHY LARGEST HEAP PER DEVICE: prevents double-counting small PCIe BAR
+                // DEVICE_LOCAL|HOST_VISIBLE alias heaps (~256 MB) on the same GPU while still
+                // summing across multi-GPU discrete configurations.
+                long largestDeviceLocalHeap = 0;
                 for (uint heapIndex = 0; heapIndex < heapCount; heapIndex++)
                 {
-                    ulong heapSize = props.MemoryHeaps[heapIndex * 2];
-                    uint heapFlags = (uint)(props.MemoryHeaps[(heapIndex * 2) + 1] & 0xFFFFFFFFUL);
-                    if ((heapFlags & VkMemoryHeapDeviceLocalBit) != 0)
+                    ulong heapSize = memProps.MemoryHeaps[heapIndex * 2];
+                    uint heapFlags = (uint)(memProps.MemoryHeaps[(heapIndex * 2) + 1] & 0xFFFFFFFFUL);
+                    if ((heapFlags & VkMemoryHeapDeviceLocalBit) != 0 && (long)heapSize > largestDeviceLocalHeap)
                     {
-                        totalDeviceLocalBytes += (long)heapSize;
+                        largestDeviceLocalHeap = (long)heapSize;
                     }
+                }
+
+                if (largestDeviceLocalHeap > 0)
+                {
+                    deviceCaps.Add((deviceType, largestDeviceLocalHeap));
                 }
             }
 
-            return totalDeviceLocalBytes;
+            long discreteTotal = 0;
+            foreach (var cap in deviceCaps)
+            {
+                if (cap.DeviceType == VkPhysicalDeviceTypeDiscreteGpu)
+                {
+                    discreteTotal += cap.PrimaryDeviceLocalBytes;
+                }
+            }
+
+            if (discreteTotal > 0)
+            {
+                return discreteTotal;
+            }
+
+            long nonCpuTotal = 0;
+            foreach (var cap in deviceCaps)
+            {
+                if (cap.DeviceType == VkPhysicalDeviceTypeIntegratedGpu || cap.DeviceType != VkPhysicalDeviceTypeCpu)
+                {
+                    nonCpuTotal += cap.PrimaryDeviceLocalBytes;
+                }
+            }
+
+            return nonCpuTotal;
         }
         finally
         {
@@ -212,6 +264,7 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
             _vkCreateInstance = null;
             _vkDestroyInstance = null;
             _vkEnumeratePhysicalDevices = null;
+            _vkGetPhysicalDeviceProperties = null;
             _vkGetPhysicalDeviceMemoryProperties = null;
             if (_libraryHandle != IntPtr.Zero)
             {
@@ -222,13 +275,13 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
                 catch
                 {
                 }
-
                 _libraryHandle = IntPtr.Zero;
             }
         }
     }
 
     #region Vulkan interop
+
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private unsafe delegate int VkCreateInstanceProc(VkInstanceCreateInfo* pCreateInfo, IntPtr pAllocator, IntPtr* pInstance);
 
@@ -237,6 +290,9 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private unsafe delegate int VkEnumeratePhysicalDevicesProc(IntPtr instance, uint* pPhysicalDeviceCount, IntPtr* pPhysicalDevices);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private unsafe delegate void VkGetPhysicalDevicePropertiesProc(IntPtr physicalDevice, byte* pProperties);
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private unsafe delegate void VkGetPhysicalDeviceMemoryPropertiesProc(IntPtr physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties);
@@ -289,5 +345,6 @@ public sealed class VulkanVramProbe : IVramProbe, IDisposable
         [FieldOffset(264)]
         public fixed ulong MemoryHeaps[MaxMemoryHeaps * 2];
     }
+
     #endregion
 }

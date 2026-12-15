@@ -150,6 +150,18 @@ public interface IKvCacheSnapshotStore
         out KvCacheSnapshot? snapshot);
 
     /// <summary>
+    /// Reads token accounting metadata for a live, compatible hibernated snapshot without consuming
+    /// or copying its native state bytes.
+    /// WHY: allows <c>JoinSession</c> and <c>GetSessionTokenCount</c> after a client reconnect to
+    /// verify retained context length without eagerly consuming a VRAM slot until inference starts.
+    /// </summary>
+    bool TryPeekMetadata(
+        string sessionId,
+        KvCacheSnapshotFingerprint expectedFingerprint,
+        out int pastTokens,
+        out int[] tokenSequence);
+
+    /// <summary>
     /// Checks whether a live, non-expired snapshot currently exists for <paramref name="sessionId"/>.
     /// </summary>
     bool Contains(string sessionId);

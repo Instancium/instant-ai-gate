@@ -172,6 +172,79 @@ public class BackendFacade : IBackendFacade
         return embeddings;
     }
 
+    public long GetSequenceStateSize(IContextHandle contextHandle, int seqId)
+    {
+        if (contextHandle is not LlamaContextHandle nativeHandle || nativeHandle.Pointer == IntPtr.Zero)
+        {
+            return 0L;
+        }
+
+        nuint size = LlamaNative.llama_state_seq_get_size(nativeHandle.Pointer, seqId);
+        return size <= long.MaxValue ? (long)size : long.MaxValue;
+    }
+
+    public byte[]? ExportSequenceState(IContextHandle contextHandle, int seqId, long maxBytes)
+    {
+        if (contextHandle is not LlamaContextHandle nativeHandle
+            || nativeHandle.Pointer == IntPtr.Zero
+            || maxBytes <= 0)
+        {
+            return null;
+        }
+
+        nuint requiredSize = LlamaNative.llama_state_seq_get_size(nativeHandle.Pointer, seqId);
+        if (requiredSize == 0
+            || requiredSize > (nuint)maxBytes
+            || requiredSize > (nuint)int.MaxValue)
+        {
+            return null;
+        }
+
+        byte[] buffer = new byte[(int)requiredSize];
+        nuint written = LlamaNative.llama_state_seq_get_data(
+            nativeHandle.Pointer,
+            buffer,
+            requiredSize,
+            seqId);
+
+        if (written == 0)
+        {
+            return null;
+        }
+
+        if (written < requiredSize)
+        {
+            Array.Resize(ref buffer, (int)written);
+        }
+
+        return buffer;
+    }
+
+    public bool ImportSequenceState(IContextHandle contextHandle, int seqId, byte[] stateData)
+    {
+        if (contextHandle is not LlamaContextHandle nativeHandle
+            || nativeHandle.Pointer == IntPtr.Zero
+            || stateData is null
+            || stateData.Length == 0)
+        {
+            return false;
+        }
+
+        IntPtr mem = LlamaNative.llama_get_memory(nativeHandle.Pointer);
+        if (mem != IntPtr.Zero)
+        {
+            LlamaNative.llama_memory_seq_rm(mem, seqId, -1, -1);
+        }
+
+        nuint read = LlamaNative.llama_state_seq_set_data(
+            nativeHandle.Pointer,
+            stateData,
+            (nuint)stateData.Length,
+            seqId);
+
+        return read > 0;
+    }
+
     public void SetLogCallback(BackendLogCallback callback)
     {
         _nativeLogCallback = (level, text, _) =>

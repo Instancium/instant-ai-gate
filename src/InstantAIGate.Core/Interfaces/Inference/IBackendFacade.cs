@@ -1,4 +1,4 @@
-﻿namespace InstantAIGate.Core.Interfaces.Inference
+namespace InstantAIGate.Core.Interfaces.Inference
 {
     using InstantAIGate.Core.Dtos.Config;
     using InstantAIGate.Core.Interfaces.Native;
@@ -36,5 +36,25 @@
         float[]? GetEmbeddings(IContextHandle contextHandle, int seqId);
 
         int GetEmbeddingDimension(IModelHandle modelHandle);
+
+        /// <summary>
+        /// Queries the exact serialized byte size of a single sequence's KV-cache state without
+        /// allocating a managed buffer. Returns 0 when unavailable or unsupported.
+        /// WHY DEFAULT IMPLEMENTATION: preserves source compatibility for existing test doubles.
+        /// </summary>
+        long GetSequenceStateSize(IContextHandle contextHandle, int seqId) => 0L;
+
+        /// <summary>
+        /// Exports a single sequence's KV-cache state into host RAM when its exact size does not
+        /// exceed <paramref name="maxBytes"/>. Returns <c>null</c> without allocating if the state is
+        /// empty, exceeds <paramref name="maxBytes"/>, or cannot be serialized.
+        /// </summary>
+        byte[]? ExportSequenceState(IContextHandle contextHandle, int seqId, long maxBytes) => null;
+
+        /// <summary>
+        /// Restores a previously exported sequence KV-cache state into <paramref name="contextHandle"/>.
+        /// Returns <c>true</c> when the native backend accepted the state bytes.
+        /// </summary>
+        bool ImportSequenceState(IContextHandle contextHandle, int seqId, byte[] stateData) => false;
     }
 }

@@ -34,6 +34,8 @@ public class Program
             builder.Configuration.GetSection("InstantAIGate:Storage"));
         builder.Services.Configure<SessionSettings>(
             builder.Configuration.GetSection(SessionSettings.SectionName));
+        builder.Services.Configure<KvCacheOffloadSettings>(
+            builder.Configuration.GetSection(KvCacheOffloadSettings.SectionName));
         builder.Services.Configure<AttachmentStorageOptions>(
             builder.Configuration.GetSection(AttachmentStorageOptions.SectionName));
         builder.Services.Configure<ResourceGuardSettings>(

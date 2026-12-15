@@ -10,6 +10,7 @@ internal static partial class LlamaNative
     private const string LibraryName = "llama";
 
     #region Backend Management
+
     /// <summary>
     /// Accepts a token into the sampler to update its internal state.
     /// </summary>
@@ -45,9 +46,11 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_detach_threadpool(IntPtr ctx);
+
     #endregion
 
     #region Model Management
+
     /// <summary>
     /// Gets default model parameters.
     /// </summary>
@@ -234,9 +237,11 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr llama_get_model(IntPtr ctx);
+
     #endregion
 
     #region Context Management
+
     /// <summary>
     /// Represents a chat message for template application.
     /// </summary>
@@ -316,9 +321,11 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern LlamaPoolingType llama_pooling_type(IntPtr ctx);
+
     #endregion
 
     #region Encoding and Decoding
+
     /// <summary>
     /// Encodes a batch of tokens.
     /// </summary>
@@ -354,9 +361,11 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr llama_get_embeddings_seq(IntPtr ctx, int seqId);
+
     #endregion
 
     #region Vocabulary
+
     /// <summary>
     /// Gets vocabulary type.
     /// </summary>
@@ -487,9 +496,11 @@ internal static partial class LlamaNative
         IntPtr text,
         int textSize,
         [MarshalAs(UnmanagedType.I1)] bool removeSpecial);
+
     #endregion
 
     #region Sampling
+
     /// <summary>
     /// Gets default sampler chain parameters.
     /// </summary>
@@ -623,9 +634,11 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern uint llama_sampler_get_seed(IntPtr sampler);
+
     #endregion
 
     #region Utilities
+
     /// <summary>
     /// Gets llama.cpp version string.
     /// </summary>
@@ -717,9 +730,11 @@ internal static partial class LlamaNative
     public static extern void llama_log_set(
         GgmlLogCallback logCallback,
         IntPtr userData);
+
     #endregion
 
     #region Performance
+
     /// <summary>
     /// Gets performance context data.
     /// </summary>
@@ -737,9 +752,11 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_perf_context_reset(IntPtr ctx);
+
     #endregion
 
     #region Batch Management
+
     /// <summary>
     /// Allocates a batch of tokens on the heap that can hold a maximum of n_tokens.
     /// </summary>
@@ -754,9 +771,11 @@ internal static partial class LlamaNative
     /// </summary>
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern void llama_batch_free(LlamaBatch batch);
+
     #endregion
 
     #region Memory Management
+
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     public static extern IntPtr llama_get_memory(IntPtr ctx);
 
@@ -794,6 +813,41 @@ internal static partial class LlamaNative
     public static extern int llama_memory_seq_pos_max(
         IntPtr mem,
         int seqId);
+
+    #endregion
+
+    #region State Serialization
+
+    /// <summary>
+    /// Returns the exact size in bytes needed to copy the KV-cache state of a single sequence.
+    /// Matches <c>size_t llama_state_seq_get_size(struct llama_context * ctx, llama_seq_id seq_id)</c>.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern nuint llama_state_seq_get_size(IntPtr ctx, int seqId);
+
+    /// <summary>
+    /// Copies the KV-cache state of a single sequence into <paramref name="dst"/>.
+    /// Matches <c>size_t llama_state_seq_get_data(struct llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id)</c>.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern nuint llama_state_seq_get_data(
+        IntPtr ctx,
+        [Out] byte[] dst,
+        nuint size,
+        int seqId);
+
+    /// <summary>
+    /// Restores sequence KV-cache state bytes (previously exported by <see cref="llama_state_seq_get_data"/>)
+    /// into <paramref name="destSeqId"/>. Returns positive byte count on success, 0 on failure.
+    /// Matches <c>size_t llama_state_seq_set_data(struct llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id dest_seq_id)</c>.
+    /// </summary>
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern nuint llama_state_seq_set_data(
+        IntPtr ctx,
+        [In] byte[] src,
+        nuint size,
+        int destSeqId);
+
     #endregion
 }
 

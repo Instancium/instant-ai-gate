@@ -174,6 +174,47 @@ public sealed class InMemoryKvCacheSnapshotStore : IKvCacheSnapshotStore
     }
 
     /// <inheritdoc />
+    public bool TryPeekMetadata(
+        string sessionId,
+        KvCacheSnapshotFingerprint expectedFingerprint,
+        out int pastTokens,
+        out int[] tokenSequence)
+    {
+        pastTokens = 0;
+        tokenSequence = Array.Empty<int>();
+        if (string.IsNullOrWhiteSpace(sessionId) || expectedFingerprint is null)
+        {
+            return false;
+        }
+
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        lock (_syncLock)
+        {
+            if (!_entries.TryGetValue(sessionId, out LinkedListNode<KvCacheSnapshot>? node))
+            {
+                return false;
+            }
+
+            KvCacheSnapshot candidate = node.Value;
+            if (now >= candidate.ExpiresAtUtc || !candidate.Fingerprint.Matches(expectedFingerprint))
+            {
+                RemoveNodeLocked(node);
+                return false;
+            }
+
+            // Touch LRU position on reconnect so actively reattaching clients stay warm.
+            _lruOrder.Remove(node);
+            _lruOrder.AddFirst(node);
+
+            pastTokens = candidate.PastTokens;
+            tokenSequence = candidate.TokenSequence.Length > 0
+                ? (int[])candidate.TokenSequence.Clone()
+                : Array.Empty<int>();
+            return true;
+        }
+    }
+
+    /// <inheritdoc />
     public bool Contains(string sessionId)
     {
         if (string.IsNullOrWhiteSpace(sessionId))
