@@ -30,6 +30,7 @@ using System.Threading.Tasks;
 public class GatewayHub : Hub<IGatewayHubClient>
 {
     public const string AdminGroupName = "GatewayAdminGroup";
+
     private readonly ISessionInferenceManager _sessionManager;
     private readonly IInferenceEngine _inferenceEngine;
     private readonly IModelManager _modelManager;
@@ -149,6 +150,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
     }
 
     #region Connection Lifecycle
+
     public override async Task OnConnectedAsync()
     {
         try
@@ -188,9 +190,11 @@ public class GatewayHub : Hub<IGatewayHubClient>
             Context.ConnectionId);
         await base.OnDisconnectedAsync(exception);
     }
+
     #endregion
 
     #region Data Plane (GatewayUser)
+
     [Authorize(Policy = "GatewayUser")]
     public async Task JoinSession(string sessionId, string repoId)
     {
@@ -206,7 +210,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
                     $"Server is downloading startup model '{snapshot.ActiveModelId}' ({progressStr}%). Please wait."));
                 return;
             }
-
             if (snapshot.Status == GatewayOperationalStatus.ModelLoading)
             {
                 await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
@@ -215,7 +218,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
                     $"Server is loading startup model '{snapshot.ActiveModelId}' into memory. Please wait."));
                 return;
             }
-
             if (snapshot.Status == GatewayOperationalStatus.Faulted)
             {
                 await Clients.Caller.ReceiveError(new GatewayErrorEnvelope(
@@ -236,7 +238,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
                         "No active model is loaded on Remote Gateway. Server has no model in memory."));
                     return;
                 }
-
                 repoId = defaultSettings.RepoId;
             }
             else
@@ -316,7 +317,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
                     {
                         terminalEmitted = true;
                     }
-
                     await Clients.Caller.ReceiveTokenDelta(delta);
                 }
 
@@ -499,9 +499,11 @@ public class GatewayHub : Hub<IGatewayHubClient>
         HardwareMetricsDto hardware = _hardwareTelemetryProvider.CaptureMetrics();
         return Task.FromResult(ResourceHeadroomEvaluator.Evaluate(hardware, _resourceGuardSettings));
     }
+
     #endregion
 
     #region User Observability & Gateway Status
+
     [Authorize(Policy = "GatewayUser")]
     public Task<GatewayStatusDetails> GetGatewayStatus()
     {
@@ -575,9 +577,11 @@ public class GatewayHub : Hub<IGatewayHubClient>
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
         _logger.LogDebug("Connection {ConnectionId} unsubscribed from {GroupName}", Context.ConnectionId, groupName);
     }
+
     #endregion
 
     #region Control Plane (GatewayAdmin)
+
     [Authorize(Policy = "GatewayAdmin")]
     public async Task PurgeIdleContextsAsync(string repoId)
     {
@@ -612,6 +616,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profile);
         bool visionSupport = targetModel?.RequiresVisionProjector ?? false;
         bool embeddingsEnabled = hwProfile.Embeddings || isEmbedding;
+
         var settings = new ModelSettings
         {
             RepoId = repoId,
@@ -628,6 +633,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
             UseMemoryLock = hwProfile.UseMemoryLock,
             MaxContexts = hwProfile.MaxContexts
         };
+
         _stateManager.SetLoading(repoId, $"Loading model '{repoId}'");
         try
         {
@@ -657,6 +663,19 @@ public class GatewayHub : Hub<IGatewayHubClient>
         _stateManager.SetLoading(repoId, $"Swapping to model '{repoId}'");
         try
         {
+            var existingSameType = _modelManager.ActiveModels.Values
+                .Where(m => m.Type == config.Type && !string.Equals(m.RepoId, config.RepoId, StringComparison.OrdinalIgnoreCase))
+                .Select(m => m.RepoId)
+                .ToList();
+
+            foreach (string oldRepoId in existingSameType)
+            {
+                await _sessionManager.EvictInactiveSessionsForModelAsync(
+                    oldRepoId,
+                    destroySlot: true,
+                    Context.ConnectionAborted);
+            }
+
             await _modelManager.SwapModelAsync(config, Context.ConnectionAborted);
             string primaryRepoId = _modelManager.GetActiveSettings()?.RepoId ?? repoId;
             _stateManager.SetReady(primaryRepoId);
@@ -671,6 +690,11 @@ public class GatewayHub : Hub<IGatewayHubClient>
     [Authorize(Policy = "GatewayAdmin")]
     public async Task UnloadModelAsync(string repoId)
     {
+        await _sessionManager.EvictInactiveSessionsForModelAsync(
+            repoId,
+            destroySlot: true,
+            Context.ConnectionAborted);
+
         await _modelManager.UnloadModelAsync(repoId, Context.ConnectionAborted);
         var remaining = _modelManager.GetActiveModels().ToList();
         if (remaining.Count == 0)
@@ -717,13 +741,14 @@ public class GatewayHub : Hub<IGatewayHubClient>
         {
             throw new HubException("Queue limit must be greater than zero.");
         }
-
         _queueManager.UpdateQueueLimit(limit);
         return Task.CompletedTask;
     }
+
     #endregion
 
     #region Helpers
+
     private ChatMessage ResolveAttachmentRefs(string sessionId, ChatMessage message)
     {
         if (_attachmentResolver is not null)
@@ -777,6 +802,7 @@ public class GatewayHub : Hub<IGatewayHubClient>
         bool isEmbedding = HardwareProfilePolicy.IsEmbeddingModel(targetModel.Id, targetModel.Architecture);
         string profileName = _profilePolicy.ResolveProfileName(profile, isEmbedding);
         HardwareProfileSettings hwProfile = _profilePolicy.ResolveProfile(profileName);
+
         return new ModelSettings
         {
             RepoId = targetModel.Id,
@@ -794,5 +820,6 @@ public class GatewayHub : Hub<IGatewayHubClient>
             MaxContexts = hwProfile.MaxContexts
         };
     }
+
     #endregion
 }

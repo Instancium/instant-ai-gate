@@ -13,6 +13,20 @@ public interface ISessionInferenceManager
     Task CreateSessionAsync(SessionStartRequest request, CancellationToken ct = default);
     Task CreateSessionAsync(SessionStartRequest request, string? connectionId, CancellationToken ct = default);
     Task ReleaseSessionAsync(string sessionId, bool destroySlot = false, CancellationToken ct = default);
+
+    /// <summary>
+    /// Releases all non-generating sessions (<c>Idle</c> or <c>DisconnectedGracePeriod</c>) bound to
+    /// <paramref name="repoId"/> so model unload/swap drains deterministically instead of waiting
+    /// for grace or idle timers to expire.
+    /// WHY DEFAULT IMPLEMENTATION: preserves source compatibility for existing mocks and test doubles.
+    /// </summary>
+    /// <param name="repoId">Model repository identifier whose inactive sessions should be evicted.</param>
+    /// <param name="destroySlot">When <c>true</c>, destroys native contexts directly instead of pooling them.</param>
+    /// <param name="ct">Cancellation token.</param>
+    /// <returns>The number of inactive sessions evicted.</returns>
+    Task<int> EvictInactiveSessionsForModelAsync(string repoId, bool destroySlot = true, CancellationToken ct = default) =>
+        Task.FromResult(0);
+
     void BindConnection(string sessionId, string connectionId);
     void UnbindConnection(string sessionId);
     void NotifyConnectionDisconnected(string connectionId);

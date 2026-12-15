@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Logging;
 using System;
 using System.Threading.Channels;
 
@@ -23,6 +24,7 @@ public class Program
     public static void Main(string[] args)
     {
         var builder = WebApplication.CreateBuilder(args);
+
         builder.Host.UseWindowsService(options =>
         {
             options.ServiceName = "InstantAIGate.Server";
@@ -62,6 +64,8 @@ public class Program
         {
             options.MaximumReceiveMessageSize = gatewayTransportOptions.GetEffectiveReceiveMessageSize();
             options.MaximumParallelInvocationsPerClient = gatewayTransportOptions.GetEffectiveParallelInvocationsPerClient();
+            options.KeepAliveInterval = gatewayTransportOptions.GetEffectiveKeepAliveInterval();
+            options.ClientTimeoutInterval = gatewayTransportOptions.GetEffectiveClientTimeout();
             options.EnableDetailedErrors = gatewayTransportOptions.EnableDetailedErrors;
         });
 
@@ -88,7 +92,7 @@ public class Program
         var nativeLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("NativeStreamRedirector");
         InstantAIGate.Native.Logging.NativeStreamRedirector.Initialize(logMessage =>
         {
-            nativeLogger.LogDebug("{NativeMessage}", logMessage);
+            LogNativeStderrMessage(nativeLogger, logMessage);
         });
 
         app.UseMiddleware<GatewayExceptionMiddleware>();
@@ -115,6 +119,38 @@ public class Program
         app.MapAttachmentEndpoints();
         app.MapHub<GatewayHub>("/hub/gateway");
         app.MapFallbackToFile("index.html");
+
         app.Run();
+    }
+
+    /// <summary>
+    /// Classifies raw C++ stderr output so backend allocation faults (Vulkan/CUDA OOM, assertions,
+    /// allocation errors) surface in operator logs and the dashboard terminal instead of being
+    /// hidden below the default Info threshold.
+    /// </summary>
+    private static void LogNativeStderrMessage(ILogger logger, string logMessage)
+    {
+        if (string.IsNullOrWhiteSpace(logMessage))
+        {
+            return;
+        }
+
+        if (logMessage.Contains("error", StringComparison.OrdinalIgnoreCase)
+            || logMessage.Contains("failed", StringComparison.OrdinalIgnoreCase)
+            || logMessage.Contains("out of memory", StringComparison.OrdinalIgnoreCase)
+            || logMessage.Contains("GGML_ASSERT", StringComparison.OrdinalIgnoreCase)
+            || logMessage.Contains("VK_ERROR", StringComparison.OrdinalIgnoreCase))
+        {
+            logger.LogError("{NativeMessage}", logMessage);
+            return;
+        }
+
+        if (logMessage.Contains("warn", StringComparison.OrdinalIgnoreCase))
+        {
+            logger.LogWarning("{NativeMessage}", logMessage);
+            return;
+        }
+
+        logger.LogDebug("{NativeMessage}", logMessage);
     }
 }

@@ -1,4 +1,4 @@
-﻿namespace InstantAIGate.Native.Inference;
+namespace InstantAIGate.Native.Inference;
 
 using InstantAIGate.Core.Dtos.Config;
 using InstantAIGate.Core.Dtos.Inference.Native;
@@ -15,8 +15,11 @@ public class BackendFacade : IBackendFacade
     private static GgmlLogCallback? _nativeLogCallback;
 
     public void LoadAllBackends() => LlamaNative.llama_backend_init();
+
     public void BackendInit() => LlamaNative.llama_backend_init();
+
     public void BackendFree() => LlamaNative.llama_backend_free();
+
     public bool SupportsGpuOffload() => LlamaNative.llama_supports_gpu_offload();
 
     public IModelHandle LoadModel(ModelSettings settings, string modelPath)
@@ -30,6 +33,7 @@ public class BackendFacade : IBackendFacade
         modelParams.SplitMode = settings.GpuLayerCount > 0
             ? LlamaSplitMode.Layer
             : LlamaSplitMode.None;
+
         IntPtr ptr = LlamaNative.llama_model_load_from_file(modelPath, in modelParams, (nuint)modelPath.Length);
         return ptr != IntPtr.Zero
             ? new LlamaModelHandle(ptr)
@@ -40,9 +44,11 @@ public class BackendFacade : IBackendFacade
     {
         if (modelHandle is not LlamaModelHandle nativeHandle || nativeHandle.Pointer == IntPtr.Zero)
             throw new ArgumentException("Invalid model handle type.", nameof(modelHandle));
+
         int dimension = LlamaNative.llama_model_n_embd(nativeHandle.Pointer);
         if (dimension <= 0)
             throw new InvalidOperationException("Native engine returned non-positive embedding dimension.");
+
         return dimension;
     }
 
@@ -50,6 +56,7 @@ public class BackendFacade : IBackendFacade
     {
         if (contextHandle is not LlamaContextHandle nativeHandle || nativeHandle.Pointer == IntPtr.Zero)
             return false;
+
         IntPtr mem = LlamaNative.llama_get_memory(nativeHandle.Pointer);
         return mem != IntPtr.Zero && LlamaNative.llama_memory_can_shift(mem);
     }
@@ -58,6 +65,7 @@ public class BackendFacade : IBackendFacade
     {
         if (contextHandle is not LlamaContextHandle nativeHandle || nativeHandle.Pointer == IntPtr.Zero)
             return false;
+
         IntPtr mem = LlamaNative.llama_get_memory(nativeHandle.Pointer);
         return mem != IntPtr.Zero && LlamaNative.llama_memory_seq_rm(mem, seqId, p0, p1);
     }
@@ -66,6 +74,7 @@ public class BackendFacade : IBackendFacade
     {
         if (contextHandle is not LlamaContextHandle nativeHandle || nativeHandle.Pointer == IntPtr.Zero)
             return;
+
         IntPtr mem = LlamaNative.llama_get_memory(nativeHandle.Pointer);
         if (mem != IntPtr.Zero)
         {
@@ -81,6 +90,11 @@ public class BackendFacade : IBackendFacade
         var ctxParams = LlamaNative.llama_context_default_params();
         ctxParams.NCtx = settings.ContextSize > 0 ? (uint)settings.ContextSize : 2048;
         ctxParams.NBatch = settings.BatchSize > 0 ? (uint)settings.BatchSize : 512;
+        // WHY CLAMP UBATCH: llama_init_from_model rejects configurations where physical ubatch exceeds logical batch.
+        if (ctxParams.NUbatch == 0 || ctxParams.NUbatch > ctxParams.NBatch)
+        {
+            ctxParams.NUbatch = ctxParams.NBatch;
+        }
         ctxParams.NThreads = settings.Threads > 0 ? settings.Threads : Environment.ProcessorCount;
         ctxParams.NThreadsBatch = ctxParams.NThreads;
         ctxParams.Embeddings = settings.Embeddings;
@@ -143,13 +157,16 @@ public class BackendFacade : IBackendFacade
     {
         if (contextHandle is not LlamaContextHandle nativeHandle || nativeHandle.Pointer == IntPtr.Zero)
             return null;
+
         IntPtr embeddingsPtr = LlamaNative.llama_get_embeddings_seq(nativeHandle.Pointer, seqId);
         if (embeddingsPtr == IntPtr.Zero)
             return null;
+
         IntPtr modelPtr = LlamaNative.llama_get_model(nativeHandle.Pointer);
         int embeddingDim = LlamaNative.llama_model_n_embd(modelPtr);
         if (embeddingDim <= 0)
             return null;
+
         float[] embeddings = new float[embeddingDim];
         Marshal.Copy(embeddingsPtr, embeddings, 0, embeddingDim);
         return embeddings;
@@ -217,7 +234,6 @@ public class BackendFacade : IBackendFacade
         {
             return;
         }
-
         LlamaNative.llama_perf_context_reset(nativeHandle.Pointer);
     }
 }

@@ -23,18 +23,23 @@ using System.Threading.Tasks;
 
 public class ModelProvider : IModelProvider, IDisposable
 {
+    private const int MaxRecentNativeDiagnostics = 8;
+
     private readonly ILogger<ModelProvider> _logger;
     private readonly IBackendFacade _backendFacade;
     private readonly IVisionFacade _visionFacade;
     private readonly IHardwareTelemetryProvider? _hardwareTelemetryProvider;
     private readonly ResourceGuardSettings _resourceGuardSettings;
 
-    // RULE OF OPAQUE HANDLES: IntPtr replaced with Marker Interfaces
-    private readonly ConcurrentDictionary<string, IModelHandle> _modelCache = new();
-    private readonly ConcurrentDictionary<string, VisionContext> _visionCache = new();
-    private readonly ConcurrentDictionary<string, ModelSettings> _configCache = new();
-    private readonly ConcurrentDictionary<string, ConcurrentBag<IContextHandle>> _pools = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _initLocks = new();
+    // RULE OF OPAQUE HANDLES: IntPtr replaced with Marker Interfaces.
+    // OrdinalIgnoreCase aligns lookup semantics with ModelManager across all repoId keys.
+    private readonly ConcurrentDictionary<string, IModelHandle> _modelCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, VisionContext> _visionCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ModelSettings> _configCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ConcurrentBag<IContextHandle>> _pools = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _initLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly ConcurrentQueue<string> _recentNativeDiagnostics = new();
     private static bool _isBackendInitialized;
     private static readonly object _backendLock = new();
     private static BackendLogCallback? _logCallback;
@@ -59,6 +64,7 @@ public class ModelProvider : IModelProvider, IDisposable
     }
 
     #region Logging & Bootstrapping
+
     private void RedirectStderr()
     {
         lock (_stderrLock)
@@ -90,6 +96,12 @@ public class ModelProvider : IModelProvider, IDisposable
         if (string.IsNullOrWhiteSpace(message) || _staticLogger == null) return;
         string cleanMessage = message.TrimEnd('\n', '\r');
         if (string.IsNullOrWhiteSpace(cleanMessage)) return;
+
+        if (level is 2 or 3)
+        {
+            RecordNativeDiagnostic(cleanMessage);
+        }
+
         try
         {
             switch (level)
@@ -109,11 +121,34 @@ public class ModelProvider : IModelProvider, IDisposable
         }
     }
 
+    private static void RecordNativeDiagnostic(string line)
+    {
+        _recentNativeDiagnostics.Enqueue(line);
+        while (_recentNativeDiagnostics.Count > MaxRecentNativeDiagnostics
+            && _recentNativeDiagnostics.TryDequeue(out _))
+        {
+        }
+    }
+
+    private static string? GetRecentNativeDiagnosticSummary()
+    {
+        string[] snapshot = _recentNativeDiagnostics.ToArray();
+        if (snapshot.Length == 0)
+        {
+            return null;
+        }
+
+        int start = Math.Max(0, snapshot.Length - 3);
+        return string.Join(" | ", snapshot[start..]);
+    }
+
     private class LlamaStderrLogger : TextWriter
     {
         private readonly ILogger _logger;
         private readonly StringBuilder _buffer = new();
+
         public LlamaStderrLogger(ILogger logger) => _logger = logger;
+
         public override Encoding Encoding => Encoding.UTF8;
 
         public override void Write(char value)
@@ -134,9 +169,13 @@ public class ModelProvider : IModelProvider, IDisposable
             string line = _buffer.ToString().TrimEnd('\n', '\r');
             _buffer.Clear();
             if (!string.IsNullOrWhiteSpace(line))
+            {
+                RecordNativeDiagnostic(line);
                 _logger.LogWarning("[llama.cpp STDERR] {Message}", line);
+            }
         }
     }
+
     #endregion
 
     public bool IsLoaded(string repoId) => _modelCache.ContainsKey(repoId);
@@ -152,6 +191,7 @@ public class ModelProvider : IModelProvider, IDisposable
         try
         {
             if (_modelCache.ContainsKey(repoId)) return;
+
             lock (_backendLock)
             {
                 if (!_isBackendInitialized)
@@ -173,6 +213,7 @@ public class ModelProvider : IModelProvider, IDisposable
             {
                 _configCache.TryAdd(repoId, config);
                 _logger.LogInformation("Model '{RepoId}' loaded successfully.", repoId);
+
                 if (config.VisionSupport && !string.IsNullOrEmpty(resolvedPaths.VisionProjectorPath))
                 {
                     var visionContext = _visionFacade.InitializeContext(resolvedPaths.VisionProjectorPath, modelHandle, config);
@@ -234,6 +275,7 @@ public class ModelProvider : IModelProvider, IDisposable
         VisionContext? requestVisionContext = masterVisionContext != null
             ? new VisionContext(masterVisionContext.Handle, _ => { })
             : null;
+
         return new InferenceContext(textContext, requestVisionContext);
     }
 
@@ -268,7 +310,6 @@ public class ModelProvider : IModelProvider, IDisposable
                 "Initial native context allocation for '{RepoId}' (ContextSize={ContextSize}) failed; " +
                 "purged {PurgedCount} idle pooled context(s) and retrying once.",
                 repoId, config.ContextSize, purged);
-
             try
             {
                 IContextHandle? retryHandle = _backendFacade.CreateContext(modelHandle, config);
@@ -286,9 +327,14 @@ public class ModelProvider : IModelProvider, IDisposable
 
         HardwareMetricsDto? hw = CaptureHardwareSafely();
         string vramDiag = ResourceHeadroomEvaluator.FormatVramDiagnostic(hw);
+        string? nativeDiag = GetRecentNativeDiagnosticSummary();
+        string nativeSuffix = string.IsNullOrWhiteSpace(nativeDiag)
+            ? string.Empty
+            : $" Native detail: {nativeDiag}.";
+
         string message =
             $"Insufficient VRAM or native memory to allocate context for '{repoId}' " +
-            $"(ContextSize={config.ContextSize}, GpuLayers={config.GpuLayerCount}). {vramDiag}. " +
+            $"(ContextSize={config.ContextSize}, GpuLayers={config.GpuLayerCount}). {vramDiag}.{nativeSuffix} " +
             "Close idle sessions, lower ContextSize in server profile, or offload auxiliary models (such as embeddings) to CPU.";
 
         _logger.LogError(firstFailure, "{Message}", message);
@@ -358,7 +404,6 @@ public class ModelProvider : IModelProvider, IDisposable
                 {
                     _logger.LogDebug(clearEx, "ClearContextMemory skipped while freeing destroyed context for '{RepoId}'.", repoId);
                 }
-
                 _backendFacade.FreeContext(ctxHandle);
                 return;
             }
@@ -391,7 +436,6 @@ public class ModelProvider : IModelProvider, IDisposable
                 _backendFacade.FreeContext(ctxHandle);
                 purgedCount++;
             }
-
             if (purgedCount > 0)
             {
                 _logger.LogInformation("Purged {Count} idle contexts for model '{RepoId}'.", purgedCount, repoId);
@@ -414,7 +458,6 @@ public class ModelProvider : IModelProvider, IDisposable
                 catch
                 {
                 }
-
                 try
                 {
                     _backendFacade.FreeContext(ctxHandle);
@@ -422,17 +465,14 @@ public class ModelProvider : IModelProvider, IDisposable
                 catch
                 {
                 }
-
                 purgedForModel++;
             }
-
             if (purgedForModel > 0)
             {
                 _logger.LogInformation("Purged {Count} idle contexts for model '{RepoId}'.", purgedForModel, kvp.Key);
                 totalPurged += purgedForModel;
             }
         }
-
         return totalPurged;
     }
 
@@ -440,6 +480,7 @@ public class ModelProvider : IModelProvider, IDisposable
     {
         if (!_modelCache.TryGetValue(repoId, out IModelHandle? modelHandle))
             throw new KeyNotFoundException($"Weights for '{repoId}' missing.");
+
         // isOwned: false ensures the caller cannot dispose the cached native model
         return Task.FromResult(new ModelWeights(modelHandle, isOwned: false, _backendFacade));
     }
@@ -453,17 +494,14 @@ public class ModelProvider : IModelProvider, IDisposable
                 _backendFacade.FreeContext(ctxHandle);
             }
         }
-
         if (_visionCache.TryRemove(repoId, out var visionCtx))
         {
             visionCtx.Dispose();
         }
-
         if (_modelCache.TryRemove(repoId, out IModelHandle? modelHandle))
         {
             _backendFacade.FreeModel(modelHandle);
         }
-
         _configCache.TryRemove(repoId, out _);
         _initLocks.TryRemove(repoId, out _);
         _logger.LogInformation("Model '{RepoId}' was successfully unloaded and memory cleared.", repoId);
@@ -485,6 +523,7 @@ public class ModelProvider : IModelProvider, IDisposable
         int totalLayers = modelHandle != null ? _backendFacade.GetModelLayerCount(modelHandle) : 0;
         int embeddingDim = modelHandle != null ? _backendFacade.GetEmbeddingDimension(modelHandle) : 0;
         long modelWeightsBytes = modelHandle != null ? (long)_backendFacade.GetModelSizeBytes(modelHandle) : 0;
+
         return new NativeModelDetails
         {
             RepoId = r,
@@ -519,11 +558,13 @@ public class ModelProvider : IModelProvider, IDisposable
                 _backendFacade.FreeContext(ctxHandle);
         foreach (var modelHandle in _modelCache.Values)
             _backendFacade.FreeModel(modelHandle);
+
         _pools.Clear();
         _modelCache.Clear();
         _visionCache.Clear();
         _initLocks.Clear();
         _configCache.Clear();
+
         lock (_backendLock)
         {
             if (_isBackendInitialized)

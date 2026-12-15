@@ -4,6 +4,7 @@ using InstantAIGate.Core.Dtos.Config;
 using InstantAIGate.Core.Dtos.Inference;
 using InstantAIGate.Core.Dtos.Session;
 using InstantAIGate.Core.Dtos.Status;
+using InstantAIGate.Core.Exceptions;
 using InstantAIGate.Core.Interfaces.Inference;
 using InstantAIGate.Core.Interfaces.Native;
 using Microsoft.Extensions.Logging;
@@ -11,6 +12,7 @@ using Microsoft.Extensions.Options;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -56,20 +58,23 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                 catch (ObjectDisposedException)
                 {
                 }
-
                 DisconnectGraceCts = null;
+            }
+        }
+
+        public TurnCancellationScope? DetachActiveTurnScope()
+        {
+            lock (LockObj)
+            {
+                TurnCancellationScope? activeTurn = ActiveTurnScope;
+                ActiveTurnScope = null;
+                return activeTurn;
             }
         }
 
         public void Dispose()
         {
-            TurnCancellationScope? activeTurn;
-            lock (LockObj)
-            {
-                activeTurn = ActiveTurnScope;
-                ActiveTurnScope = null;
-            }
-
+            TurnCancellationScope? activeTurn = DetachActiveTurnScope();
             activeTurn?.RequestTurnCancellation();
             CancelDisconnectGrace();
             ActiveContext?.Dispose();
@@ -101,9 +106,11 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         _backendFacade = backendFacade ?? throw new ArgumentNullException(nameof(backendFacade));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _timeProvider = timeProvider ?? TimeProvider.System;
+
         var options = sessionOptions?.Value ?? new SessionSettings();
         _idleTimeout = idleTimeout ?? options.IdleTimeout;
         _disconnectGracePeriod = disconnectGracePeriod ?? options.DisconnectGracePeriod;
+
         _cleanupTimer = _timeProvider.CreateTimer(
             _ => _ = CleanupIdleSessionsAsync(),
             null,
@@ -125,6 +132,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     public Task CreateSessionAsync(SessionStartRequest request, string? connectionId, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+
         if (_sessions.TryGetValue(request.SessionId, out var existingSession))
         {
             lock (existingSession.LockObj)
@@ -133,7 +141,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                 existingSession.BoundConnectionId = connectionId;
                 existingSession.Touch(_timeProvider.GetUtcNow());
             }
-
             _logger.LogInformation(
                 "Resumed existing session {SessionId} after reconnect (BoundConnectionId: {ConnectionId}). KV-cache preserved.",
                 request.SessionId, connectionId ?? "none");
@@ -151,12 +158,10 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                     racedSession.BoundConnectionId = connectionId;
                     racedSession.Touch(_timeProvider.GetUtcNow());
                 }
-
                 _logger.LogInformation(
                     "Resumed existing session {SessionId} after reconnect (race resolved, BoundConnectionId: {ConnectionId}). KV-cache preserved.",
                     request.SessionId, connectionId ?? "none");
             }
-
             return Task.CompletedTask;
         }
 
@@ -170,6 +175,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionId);
+
         if (_sessions.TryGetValue(sessionId, out var session))
         {
             lock (session.LockObj)
@@ -184,6 +190,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     public void UnbindConnection(string sessionId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+
         if (_sessions.TryGetValue(sessionId, out var session))
         {
             lock (session.LockObj)
@@ -201,14 +208,14 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     public void NotifyConnectionDisconnected(string connectionId)
     {
         if (string.IsNullOrWhiteSpace(connectionId)) return;
+
         foreach (var kvp in _sessions)
         {
             var session = kvp.Value;
             var sessionId = kvp.Key;
-            bool isBound;
             lock (session.LockObj)
             {
-                isBound = string.Equals(session.BoundConnectionId, connectionId, StringComparison.OrdinalIgnoreCase);
+                bool isBound = string.Equals(session.BoundConnectionId, connectionId, StringComparison.OrdinalIgnoreCase);
                 if (isBound)
                 {
                     session.CancelDisconnectGrace();
@@ -253,19 +260,41 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     }
 
     /// <summary>
-    /// Releases a session. Waits for the ExecutionGate to ensure no llama_decode
-    /// is in progress before disposing the native context. This prevents 0xc0000005 crashes.
+    /// Releases a session. Signals any active generation turn to cancel BEFORE awaiting
+    /// <c>ExecutionGate</c> so release/force-kill never deadlocks against an in-flight turn,
+    /// while still waiting for native <c>llama_decode</c> to exit to prevent 0xc0000005 crashes.
     /// </summary>
     public async Task ReleaseSessionAsync(string sessionId, bool destroySlot = false, CancellationToken ct = default)
     {
+        await ReleaseSessionInternalAsync(sessionId, destroySlot);
+    }
+
+    private async Task<bool> ReleaseSessionInternalAsync(string sessionId, bool destroySlot)
+    {
         if (!_sessions.TryRemove(sessionId, out var session))
         {
-            return;
+            return false;
         }
 
+        // WHY SIGNAL BEFORE WAITING: once removed from _sessions, external CancelGeneration can no
+        // longer locate the entry. Canceling the active turn first ensures LlamaInference exits
+        // its decode loop and releases ExecutionGate promptly instead of deadlocking.
+        TurnCancellationScope? activeTurn;
+        lock (session.LockObj)
+        {
+            session.CancelDisconnectGrace();
+            activeTurn = session.ActiveTurnScope;
+            session.ActiveTurnScope = null;
+        }
+        activeTurn?.RequestTurnCancellation();
+
+        bool gateAcquired = false;
+        bool sessionDisposed = false;
         try
         {
             await session.ExecutionGate.WaitAsync(CancellationToken.None);
+            gateAcquired = true;
+
             if (destroySlot && session.ActiveContext != null)
             {
                 session.ActiveContext.SuppressPool = true;
@@ -281,26 +310,88 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
             }
 
             session.Dispose();
+            sessionDisposed = true;
+            return true;
         }
         catch (ObjectDisposedException)
         {
             _logger.LogDebug(
                 "ExecutionGate already disposed during release of session {SessionId}",
                 sessionId);
+            return false;
         }
         finally
         {
+            if (gateAcquired && !sessionDisposed)
+            {
+                try
+                {
+                    session.ExecutionGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (SemaphoreFullException)
+                {
+                }
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<int> EvictInactiveSessionsForModelAsync(
+        string repoId,
+        bool destroySlot = true,
+        CancellationToken ct = default)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(repoId))
+        {
+            return 0;
+        }
+
+        var candidates = new List<string>();
+        foreach (var kvp in _sessions)
+        {
+            var session = kvp.Value;
+            if (!string.Equals(session.RepoId, repoId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
             try
             {
-                session.ExecutionGate.Release();
+                lock (session.LockObj)
+                {
+                    bool isGenerating = session.ExecutionGate.CurrentCount == 0 || session.ActiveTurnScope != null;
+                    if (!isGenerating)
+                    {
+                        candidates.Add(kvp.Key);
+                    }
+                }
             }
             catch (ObjectDisposedException)
             {
             }
-            catch (SemaphoreFullException)
+        }
+
+        int evicted = 0;
+        foreach (string sessionId in candidates)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (await ReleaseSessionInternalAsync(sessionId, destroySlot))
             {
+                evicted++;
             }
         }
+
+        if (evicted > 0)
+        {
+            _logger.LogInformation(
+                "Evicted {Count} inactive session(s) for model '{RepoId}' (DestroySlot={DestroySlot}).",
+                evicted, repoId, destroySlot);
+        }
+
+        return evicted;
     }
 
     public bool TryGetSessionRepoId(string sessionId, out string? repoId)
@@ -310,7 +401,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
             repoId = session.RepoId;
             return true;
         }
-
         repoId = null;
         return false;
     }
@@ -333,6 +423,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+
         if (!_sessions.TryGetValue(sessionId, out var session))
         {
             throw new KeyNotFoundException($"Session '{sessionId}' is not active.");
@@ -393,7 +484,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         {
             _logger.LogInformation("Graceful generation cancellation signaled for session {SessionId}.", sessionId);
         }
-
         return cancelled;
     }
 
@@ -414,17 +504,155 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         await session.ContextInitGate.WaitAsync(ct);
         try
         {
-            if (session.ActiveContext == null)
+            if (session.ActiveContext != null)
             {
-                session.ActiveContext = await _modelManager.AcquireContextAsync(session.RepoId, ct);
+                return session.ActiveContext;
             }
 
-            return session.ActiveContext;
+            await ReclaimSlotIfModelAtCapacityAsync(sessionId, session.RepoId, ct);
+
+            try
+            {
+                session.ActiveContext = await _modelManager.AcquireContextAsync(session.RepoId, ct);
+                return session.ActiveContext;
+            }
+            catch (GatewayOperationException ex) when (ex.ErrorCode == GatewayErrorCode.InsufficientVram)
+            {
+                int reclaimed = await ReclaimDisconnectedSessionsForVramAsync(sessionId, ct);
+                if (reclaimed <= 0)
+                {
+                    throw;
+                }
+
+                _logger.LogWarning(
+                    "Context allocation for session {SessionId} on '{RepoId}' hit VRAM pressure; " +
+                    "reclaimed {ReclaimedCount} disconnected grace-period session(s) and retrying once.",
+                    sessionId, session.RepoId, reclaimed);
+
+                session.ActiveContext = await _modelManager.AcquireContextAsync(session.RepoId, ct);
+                return session.ActiveContext;
+            }
         }
         finally
         {
             session.ContextInitGate.Release();
         }
+    }
+
+    /// <summary>
+    /// Proactively evicts the least-recently-used non-generating session (preferring disconnected
+    /// grace-period sessions over connected idle ones) when the target model has already reached
+    /// its configured <see cref="ModelSettings.MaxContexts"/> ceiling.
+    /// WHY: prevents new interactive requests from stalling behind lingering disconnected tabs.
+    /// </summary>
+    private async Task ReclaimSlotIfModelAtCapacityAsync(string requestingSessionId, string repoId, CancellationToken ct)
+    {
+        ModelSettings? settings = _modelManager.GetModelSettings(repoId);
+        int maxContexts = settings is { MaxContexts: > 0 } ? settings.MaxContexts : 4;
+
+        int allocatedCount = 0;
+        var candidates = new List<(string SessionId, bool IsDisconnected, DateTimeOffset LastAccessed)>();
+
+        foreach (var kvp in _sessions)
+        {
+            var entry = kvp.Value;
+            if (!string.Equals(entry.RepoId, repoId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            try
+            {
+                lock (entry.LockObj)
+                {
+                    if (entry.ActiveContext == null)
+                    {
+                        continue;
+                    }
+
+                    allocatedCount++;
+
+                    if (string.Equals(kvp.Key, requestingSessionId, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    bool isGenerating = entry.ExecutionGate.CurrentCount == 0 || entry.ActiveTurnScope != null;
+                    if (!isGenerating)
+                    {
+                        candidates.Add((kvp.Key, entry.DisconnectGraceCts != null, entry.LastAccessed));
+                    }
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (allocatedCount < maxContexts || candidates.Count == 0)
+        {
+            return;
+        }
+
+        // Priority: oldest disconnected grace-period session first, then oldest connected idle session.
+        var victim = candidates
+            .OrderByDescending(c => c.IsDisconnected)
+            .ThenBy(c => c.LastAccessed)
+            .First();
+
+        ct.ThrowIfCancellationRequested();
+        _logger.LogInformation(
+            "Model '{RepoId}' context pool saturated ({Allocated}/{MaxContexts}); " +
+            "evicting LRU inactive session {VictimSessionId} (Disconnected={IsDisconnected}) for {RequestingSessionId}.",
+            repoId, allocatedCount, maxContexts, victim.SessionId, victim.IsDisconnected, requestingSessionId);
+
+        await ReleaseSessionInternalAsync(victim.SessionId, destroySlot: false);
+    }
+
+    /// <summary>
+    /// Destroys native VRAM contexts held by non-generating disconnected grace-period sessions
+    /// across all loaded models when a fresh context allocation encounters VRAM exhaustion.
+    /// </summary>
+    private async Task<int> ReclaimDisconnectedSessionsForVramAsync(string requestingSessionId, CancellationToken ct)
+    {
+        var victims = new List<(string SessionId, DateTimeOffset LastAccessed)>();
+
+        foreach (var kvp in _sessions)
+        {
+            if (string.Equals(kvp.Key, requestingSessionId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var entry = kvp.Value;
+            try
+            {
+                lock (entry.LockObj)
+                {
+                    bool isDisconnected = entry.DisconnectGraceCts != null;
+                    bool isGenerating = entry.ExecutionGate.CurrentCount == 0 || entry.ActiveTurnScope != null;
+                    if (isDisconnected && !isGenerating && entry.ActiveContext != null)
+                    {
+                        victims.Add((kvp.Key, entry.LastAccessed));
+                    }
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        int reclaimed = 0;
+        foreach (var victim in victims.OrderBy(v => v.LastAccessed))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (await ReleaseSessionInternalAsync(victim.SessionId, destroySlot: true))
+            {
+                reclaimed++;
+            }
+        }
+
+        return reclaimed;
     }
 
     /// <inheritdoc />
@@ -600,7 +828,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                 return session.TokenSequence.ToArray();
             }
         }
-
         return Array.Empty<int>();
     }
 
@@ -613,7 +840,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                 return session.PastTokens;
             }
         }
-
         return 0;
     }
 
@@ -634,48 +860,55 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     {
         var now = _timeProvider.GetUtcNow();
         var result = new List<SessionTelemetryDto>(_sessions.Count);
+
         foreach (var kvp in _sessions)
         {
             var session = kvp.Value;
-            lock (session.LockObj)
+            try
             {
-                SessionStateType state;
-                if (session.DisconnectGraceCts != null)
+                lock (session.LockObj)
                 {
-                    state = SessionStateType.DisconnectedGracePeriod;
-                }
-                else if (session.ExecutionGate.CurrentCount == 0)
-                {
-                    state = SessionStateType.Generating;
-                }
-                else
-                {
-                    state = SessionStateType.Idle;
-                }
+                    SessionStateType state;
+                    if (session.DisconnectGraceCts != null)
+                    {
+                        state = SessionStateType.DisconnectedGracePeriod;
+                    }
+                    else if (session.ExecutionGate.CurrentCount == 0)
+                    {
+                        state = SessionStateType.Generating;
+                    }
+                    else
+                    {
+                        state = SessionStateType.Idle;
+                    }
 
-                int maxContextTokens = 0;
-                var modelSettings = _modelManager.GetModelSettings(session.RepoId);
-                if (modelSettings != null)
-                {
-                    maxContextTokens = modelSettings.ContextSize;
-                }
+                    int maxContextTokens = 0;
+                    var modelSettings = _modelManager.GetModelSettings(session.RepoId);
+                    if (modelSettings != null)
+                    {
+                        maxContextTokens = modelSettings.ContextSize;
+                    }
 
-                double idleSeconds = (now - session.LastAccessed).TotalSeconds;
-                result.Add(new SessionTelemetryDto
-                {
-                    SessionId = kvp.Key,
-                    RepoId = session.RepoId,
-                    State = state,
-                    PastTokens = session.PastTokens,
-                    MaxContextTokens = maxContextTokens,
-                    PromptTps = session.LastPromptTps,
-                    EvalTps = session.LastEvalTps,
-                    CreatedAt = session.CreatedAt,
-                    LastAccessedAt = session.LastAccessed,
-                    IdleSeconds = Math.Max(0.0, idleSeconds),
-                    HasAllocatedContext = session.ActiveContext != null,
-                    BoundConnectionId = session.BoundConnectionId
-                });
+                    double idleSeconds = (now - session.LastAccessed).TotalSeconds;
+                    result.Add(new SessionTelemetryDto
+                    {
+                        SessionId = kvp.Key,
+                        RepoId = session.RepoId,
+                        State = state,
+                        PastTokens = session.PastTokens,
+                        MaxContextTokens = maxContextTokens,
+                        PromptTps = session.LastPromptTps,
+                        EvalTps = session.LastEvalTps,
+                        CreatedAt = session.CreatedAt,
+                        LastAccessedAt = session.LastAccessed,
+                        IdleSeconds = Math.Max(0.0, idleSeconds),
+                        HasAllocatedContext = session.ActiveContext != null,
+                        BoundConnectionId = session.BoundConnectionId
+                    });
+                }
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
 
@@ -697,7 +930,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
                     {
                         continue;
                     }
-
                     shouldEvict = now - session.LastAccessed > _idleTimeout;
                 }
             }
@@ -723,7 +955,6 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
         {
             session.Dispose();
         }
-
         _sessions.Clear();
     }
 
@@ -731,6 +962,7 @@ public sealed class SessionInferenceManager : ISessionInferenceManager, IDisposa
     {
         private readonly SemaphoreSlim _gate;
         private bool _disposed;
+
         public Releaser(SemaphoreSlim gate) => _gate = gate;
 
         public void Dispose()

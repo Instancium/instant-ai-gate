@@ -11,6 +11,8 @@ using System;
 /// [<see cref="MinParallelInvocationsPerClient"/>, <see cref="MaxParallelInvocationsPerClient"/>]
 /// so a client-initiated <c>CancelGeneration</c> RPC is never queued behind an active
 /// <c>SendPromptDelta</c> invocation (ADR-0001 G1).
+/// Keep-alive and client-timeout intervals are externalized and clamped so backgrounded desktop/web
+/// clients (such as Argon) or long native prefills do not trigger false disconnect storms.
 /// </summary>
 public sealed record GatewayTransportOptions
 {
@@ -21,8 +23,8 @@ public sealed record GatewayTransportOptions
     public const int MinReceiveMessageBytes = 32_768;
 
     /// <summary>
-    /// Default inbound message size limit (2 MiB) when unspecified, providing a pragmatic fallback
-    /// for small inline Base64 attachments while heavy payloads use HTTP Claim-Check (<c>POST /api/attachments</c>).
+    /// Default inbound message size limit (32 KB) when unspecified; heavy payloads use HTTP Claim-Check
+    /// (<c>POST /api/attachments</c>).
     /// </summary>
     public const int DefaultReceiveMessageBytes = 32_768;
 
@@ -50,6 +52,38 @@ public sealed record GatewayTransportOptions
     public const int MaxParallelInvocationsPerClient = 64;
 
     /// <summary>
+    /// Default SignalR server-to-client keep-alive interval in seconds.
+    /// </summary>
+    public const int DefaultKeepAliveIntervalSeconds = 15;
+
+    /// <summary>
+    /// Minimum permitted SignalR keep-alive interval in seconds.
+    /// </summary>
+    public const int MinKeepAliveIntervalSeconds = 5;
+
+    /// <summary>
+    /// Maximum permitted SignalR keep-alive interval in seconds.
+    /// </summary>
+    public const int MaxKeepAliveIntervalSeconds = 60;
+
+    /// <summary>
+    /// Default SignalR client inactivity timeout in seconds before the server treats a transport as dropped.
+    /// WHY 90s: prevents false disconnects when OS/WebView timers throttle backgrounded chat windows
+    /// or while native multimodal prefill occupies the client/server loop.
+    /// </summary>
+    public const int DefaultClientTimeoutSeconds = 90;
+
+    /// <summary>
+    /// Minimum permitted SignalR client timeout in seconds.
+    /// </summary>
+    public const int MinClientTimeoutSeconds = 30;
+
+    /// <summary>
+    /// Maximum permitted SignalR client timeout in seconds.
+    /// </summary>
+    public const int MaxClientTimeoutSeconds = 600;
+
+    /// <summary>
     /// Requested maximum inbound message size in bytes.
     /// Values at or below zero mean "use <see cref="DefaultReceiveMessageBytes"/>".
     /// </summary>
@@ -60,6 +94,18 @@ public sealed record GatewayTransportOptions
     /// Values at or below zero select <see cref="DefaultParallelInvocationsPerClient"/>.
     /// </summary>
     public int MaximumParallelInvocationsPerClient { get; init; } = DefaultParallelInvocationsPerClient;
+
+    /// <summary>
+    /// Requested SignalR server keep-alive interval in seconds.
+    /// Values at or below zero select <see cref="DefaultKeepAliveIntervalSeconds"/>.
+    /// </summary>
+    public int KeepAliveIntervalSeconds { get; init; } = DefaultKeepAliveIntervalSeconds;
+
+    /// <summary>
+    /// Requested SignalR client timeout interval in seconds.
+    /// Values at or below zero select <see cref="DefaultClientTimeoutSeconds"/>.
+    /// </summary>
+    public int ClientTimeoutSeconds { get; init; } = DefaultClientTimeoutSeconds;
 
     /// <summary>
     /// Propagates server-side exception details to the calling client.
@@ -83,7 +129,6 @@ public sealed record GatewayTransportOptions
         int requested = MaximumReceiveMessageBytes > 0
             ? MaximumReceiveMessageBytes
             : DefaultReceiveMessageBytes;
-
         return Math.Clamp(requested, MinReceiveMessageBytes, HardReceiveMessageCeilingBytes);
     }
 
@@ -98,7 +143,36 @@ public sealed record GatewayTransportOptions
         int requested = MaximumParallelInvocationsPerClient > 0
             ? MaximumParallelInvocationsPerClient
             : DefaultParallelInvocationsPerClient;
-
         return Math.Clamp(requested, MinParallelInvocationsPerClient, MaxParallelInvocationsPerClient);
+    }
+
+    /// <summary>
+    /// Computes the effective SignalR keep-alive interval, clamped to
+    /// [<see cref="MinKeepAliveIntervalSeconds"/>, <see cref="MaxKeepAliveIntervalSeconds"/>].
+    /// </summary>
+    public TimeSpan GetEffectiveKeepAliveInterval()
+    {
+        int requested = KeepAliveIntervalSeconds > 0
+            ? KeepAliveIntervalSeconds
+            : DefaultKeepAliveIntervalSeconds;
+        int clamped = Math.Clamp(requested, MinKeepAliveIntervalSeconds, MaxKeepAliveIntervalSeconds);
+        return TimeSpan.FromSeconds(clamped);
+    }
+
+    /// <summary>
+    /// Computes the effective SignalR client timeout interval, clamped to
+    /// [<see cref="MinClientTimeoutSeconds"/>, <see cref="MaxClientTimeoutSeconds"/>] and
+    /// guaranteed to be at least twice <see cref="GetEffectiveKeepAliveInterval"/> per SignalR guidance.
+    /// </summary>
+    public TimeSpan GetEffectiveClientTimeout()
+    {
+        int requested = ClientTimeoutSeconds > 0
+            ? ClientTimeoutSeconds
+            : DefaultClientTimeoutSeconds;
+        int minAllowed = Math.Max(
+            MinClientTimeoutSeconds,
+            (int)GetEffectiveKeepAliveInterval().TotalSeconds * 2);
+        int clamped = Math.Clamp(requested, minAllowed, MaxClientTimeoutSeconds);
+        return TimeSpan.FromSeconds(clamped);
     }
 }
